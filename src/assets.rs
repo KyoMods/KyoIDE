@@ -1,6 +1,11 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use gpui::{AssetSource, Result, SharedString};
+
+pub const APP_ICON_RESOURCE: &str = "app-icon/kyoide-256.png";
+pub const APP_ICON_SVG: &[u8] = include_bytes!("../assets/app-icon/kyoide.svg");
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon/kyoide-256.png");
 
 const ICONS: &[(&str, &[u8])] = &[
     ("icons/activity.svg", include_bytes!("../assets/icons/activity.svg")),
@@ -27,12 +32,25 @@ const ICONS: &[(&str, &[u8])] = &[
     ("icons/trash.svg", include_bytes!("../assets/icons/trash.svg")),
 ];
 
+const APP_ASSETS: &[(&str, &[u8])] = &[
+    (APP_ICON_RESOURCE, APP_ICON_PNG),
+    ("app-icon/kyoide.svg", APP_ICON_SVG),
+];
+
+/// Decodes the embedded Apple Core app icon into an RGBA image for X11 window icons.
+pub fn load_window_icon() -> Option<Arc<image::RgbaImage>> {
+    image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
+        .ok()
+        .map(|img| Arc::new(img.into_rgba8()))
+}
+
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         Ok(ICONS
             .iter()
+            .chain(APP_ASSETS.iter())
             .find(|(name, _)| *name == path)
             .map(|(_, bytes)| Cow::Borrowed(*bytes)))
     }
@@ -40,6 +58,7 @@ impl AssetSource for Assets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         Ok(ICONS
             .iter()
+            .chain(APP_ASSETS.iter())
             .filter(|(name, _)| name.starts_with(path))
             .map(|(name, _)| SharedString::from(*name))
             .collect())
@@ -58,5 +77,26 @@ mod tests {
             assert!(text.contains("currentColor"), "{name} must use currentColor");
             assert!(text.contains("viewBox=\"0 0 24 24\""), "{name} viewBox");
         }
+    }
+
+    #[test]
+    fn app_icon_assets_are_valid() {
+        let svg_bytes = Assets
+            .load("app-icon/kyoide.svg")
+            .expect("no io error")
+            .expect("app icon svg present");
+        let svg_text = std::str::from_utf8(&svg_bytes).expect("utf-8 svg");
+        assert!(svg_text.contains("Apple Core"));
+        assert!(svg_text.contains("viewBox=\"0 0 120 120\""));
+
+        let png_bytes = Assets
+            .load(APP_ICON_RESOURCE)
+            .expect("no io error")
+            .expect("app icon png present");
+        assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+
+        let rgba = load_window_icon().expect("window icon decodes");
+        assert_eq!(rgba.width(), 256);
+        assert_eq!(rgba.height(), 256);
     }
 }

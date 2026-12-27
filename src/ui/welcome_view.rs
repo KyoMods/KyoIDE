@@ -1,11 +1,13 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, img, px,
+    rgba,
 };
 
 use crate::app::app_state::AppState;
 use crate::app::fonts::FontChoice;
+use crate::assets::APP_ICON_RESOURCE;
 use crate::device::manager::DeviceInfo;
 use crate::platform::environment::EnvCapabilities;
 use crate::project::generator::{
@@ -696,7 +698,46 @@ impl Render for WelcomeView {
                             .flex()
                             .flex_col()
                             .gap(px(10.0))
-                            .child(SectionLabel::new("Typeface"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .pb(px(12.0))
+                                    .border_b_1()
+                                    .border_color(theme.border_hairline)
+                                    .child(
+                                        div()
+                                            .size(px(44.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(10.0))
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(rgba(0xFFFFFF18))
+                                            .child(img(APP_ICON_RESOURCE).size_full()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .font(fonts.ui(FontWeight::SEMIBOLD))
+                                                    .text_size(px(14.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child("KyoIDE"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font(fonts.ui(FontWeight::NORMAL))
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child("Native iOS IDE"),
+                                            ),
+                                    ),
+                            )
+                            .child(div().pt(px(4.0)).child(SectionLabel::new("Typeface")))
                             .child(div().flex().gap(px(8.0)).children(font_buttons))
                             .child(div().h(px(8.0)))
                             .child(MetaRow::new("Monospace", fonts.mono.clone()).undivided())

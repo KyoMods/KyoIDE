@@ -1,9 +1,10 @@
 use gpui::{
     Context, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, img, px, rgba,
 };
 
 use crate::app::app_state::AppState;
+use crate::assets::APP_ICON_RESOURCE;
 use crate::types::{BuildProfile, ProjectKind};
 use crate::ui::device_picker::DevicePickerView;
 use crate::ui::icon::{Icon, icon};
@@ -70,7 +71,7 @@ impl Render for ToolbarView {
             .bg(theme.bg_window)
             .border_b_1()
             .border_color(theme.border_hairline)
-            // Left: plain wordmark (no duplicate monogram badge) + project breadcrumb
+            // Left: Apple Core app mark + wordmark + project breadcrumb
             .child(
                 div()
                     .flex()
@@ -79,6 +80,9 @@ impl Render for ToolbarView {
                     .child(
                         div()
                             .id("title-brand")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
                             .px(px(4.0))
                             .py(px(2.0))
                             .rounded(theme.radius_sm())
@@ -87,10 +91,23 @@ impl Render for ToolbarView {
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(ToolbarEvent::BackToWelcome);
                             }))
-                            .font(fonts.ui(FontWeight::SEMIBOLD))
-                            .text_size(px(12.5))
-                            .text_color(theme.text_primary)
-                            .child("KyoIDE"),
+                            .child(
+                                div()
+                                    .size(px(18.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.0))
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(rgba(0xFFFFFF14))
+                                    .child(img(APP_ICON_RESOURCE).size_full()),
+                            )
+                            .child(
+                                div()
+                                    .font(fonts.ui(FontWeight::SEMIBOLD))
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child("KyoIDE"),
+                            ),
                     )
                     .child(if let Some(proj_name) = &self.active_project_name {
                         div()

@@ -1,10 +1,11 @@
 use gpui::{
     Context, EventEmitter, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, img, px, rgba,
 };
 
 use crate::app::app_state::AppState;
 use crate::app::fonts::FontChoice;
+use crate::assets::APP_ICON_RESOURCE;
 use crate::ui::components::{Button, ButtonVariant, MetaRow, SectionLabel};
 use crate::ui::icon::Icon;
 
@@ -114,10 +115,26 @@ impl Render for SettingsModalView {
                             .border_color(theme.border_hairline)
                             .child(
                                 div()
-                                    .font(fonts.ui(FontWeight::MEDIUM))
-                                    .text_size(px(13.5))
-                                    .text_color(theme.text_primary)
-                                    .child("Settings"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .size(px(22.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(5.0))
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(rgba(0xFFFFFF16))
+                                            .child(img(APP_ICON_RESOURCE).size_full()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font(fonts.ui(FontWeight::MEDIUM))
+                                            .text_size(px(13.5))
+                                            .text_color(theme.text_primary)
+                                            .child("Settings"),
+                                    ),
                             )
                             .child(
                                 Button::new("settings-close")

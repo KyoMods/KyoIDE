@@ -61,6 +61,7 @@ fn main() {
                 }),
                 app_id: Some("dev.kyoide.app".into()),
                 window_decorations: Some(WindowDecorations::Client),
+                icon: kyo_ide::assets::load_window_icon(),
                 ..Default::default()
             };
 

@@ -36,7 +36,11 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the complete technical specificatio
 - `src/vm/` — `VmController`, `QemuAnathemaController`, `QmpClient`, `SharedDirTransport` (`VirtioFs` | `Plan9` | `SftpTarSync`), `SshBuildClient`, `KvmProbe`, optional `simulator_stream`
 - `src/ui/` — GPUI views (`WorkspaceView`, `ToolbarView`, `SidebarTreeView`, `TabBarView`, `EditorPaneView`, `BottomPanelView`, `LogConsoleView`, modals, `StatusBarView`, `ToastHost`)
 - `queries/` — Tree-sitter highlight queries
+- `assets/app-icon/` — Original KyoIDE Apple Core icon (`kyoide.svg`, `kyoide-256.png`, `kyoide-512.png`)
 - `scripts/wsl-exec-wrapper.sh` — POSIX wrapper for tracking and killing guest PGIDs inside WSL2
+- `scripts/install-bazel-macos.sh` — Installs Bazel into `~/.local/bin/bazel` inside the Anathema macOS VM
+- `scripts/install-bazel-ssh.sh` — Host helper running `install-bazel-macos.sh` over SSH
+- `scripts/install-desktop-entry.sh` — Installs Linux hicolor icons and `dev.kyoide.app.desktop`
 - `reference/` — Upstream reference snapshots (not compiled): `zed_Cargo.toml`, `idevice_README.md`, `zsign_help.txt`, `xtool_help.txt`, `anathema_notes.md`
 
 ## Architectural Invariants

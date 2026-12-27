@@ -92,8 +92,8 @@ ropey = "1.6.1"
 unicode-segmentation = "1.12"
 smallvec = "1.14"
 memchr = "2.7"
-# Already locked as a transitive dependency of gpui 0.3.0; enables zero-copy BGRA RenderImage frames.
-image = { version = "0.25", default-features = false }
+# Already locked as a transitive dependency of gpui 0.3.0; enables zero-copy BGRA RenderImage frames and PNG window icon decode.
+image = { version = "0.25", default-features = false, features = ["png"] }
 tree-sitter = "0.25"
 tree-sitter-swift = "0.7"
 tree-sitter-objc = "3.0"
