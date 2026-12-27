@@ -283,11 +283,11 @@ fn collect_node_spans(
         if cr.start >= line_range.end {
             break;
         }
-        let child_hint = if is_call && (fn_field == Some(child.id()) || (fn_field.is_none() && idx == 0))
-            && matches!(child.kind(), "identifier" | "simple_identifier")
+        let child_hint = if (is_call
+            && (fn_field == Some(child.id()) || (fn_field.is_none() && idx == 0))
+            && matches!(child.kind(), "identifier" | "simple_identifier"))
+            || (is_fn_decl && name_field == Some(child.id()))
         {
-            Some(HighlightKind::Function)
-        } else if is_fn_decl && name_field == Some(child.id()) {
             Some(HighlightKind::Function)
         } else if is_kw_arg
             && (name_field == Some(child.id())

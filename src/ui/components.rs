@@ -16,6 +16,8 @@ pub enum ButtonVariant {
 /// Shared control following Scarlet's quiet fill grammar:
 /// secondary controls use borderless `badge` wash; the single accent stays
 /// reserved for the primary action.
+type ButtonClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
 #[derive(IntoElement)]
 pub struct Button {
     id: ElementId,
@@ -24,7 +26,7 @@ pub struct Button {
     variant: ButtonVariant,
     height: f32,
     disabled: bool,
-    on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
+    on_click: Option<ButtonClickHandler>,
 }
 
 impl Button {

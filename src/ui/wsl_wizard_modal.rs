@@ -13,6 +13,7 @@ use crate::ui::icon::Icon;
 pub enum WslWizardEvent {
     Close,
     Inspect,
+    ImportRootfs,
     PatchWslConfig,
     ShutdownWsl,
 }
@@ -20,6 +21,7 @@ pub enum WslWizardEvent {
 pub struct WslWizardModalView {
     pub report: Option<WslHealthReport>,
     pub message: Option<String>,
+    pub busy: bool,
 }
 
 impl Default for WslWizardModalView {
@@ -33,6 +35,7 @@ impl WslWizardModalView {
         Self {
             report: None,
             message: None,
+            busy: false,
         }
     }
 }
@@ -51,6 +54,7 @@ impl Render for WslWizardModalView {
         };
         let entity = cx.entity().clone();
         let entity_inspect = entity.clone();
+        let entity_import = entity.clone();
         let entity_patch = entity.clone();
         let entity_shutdown = entity.clone();
 
@@ -181,6 +185,7 @@ impl Render for WslWizardModalView {
                                             .child(
                                                 Button::new("wsl-inspect")
                                                     .label("Inspect")
+                                                    .disabled(self.busy)
                                                     .on_click(move |_, _, cx| {
                                                         entity_inspect.update(cx, |_, cx| {
                                                             cx.emit(WslWizardEvent::Inspect);
@@ -188,8 +193,23 @@ impl Render for WslWizardModalView {
                                                     }),
                                             )
                                             .child(
+                                                Button::new("wsl-import")
+                                                    .label(if self.busy {
+                                                        "Importing"
+                                                    } else {
+                                                        "Import rootfs..."
+                                                    })
+                                                    .disabled(self.busy)
+                                                    .on_click(move |_, _, cx| {
+                                                        entity_import.update(cx, |_, cx| {
+                                                            cx.emit(WslWizardEvent::ImportRootfs);
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
                                                 Button::new("wsl-shutdown")
                                                     .label("Shutdown WSL")
+                                                    .disabled(self.busy)
                                                     .on_click(move |_, _, cx| {
                                                         entity_shutdown.update(cx, |_, cx| {
                                                             cx.emit(WslWizardEvent::ShutdownWsl);

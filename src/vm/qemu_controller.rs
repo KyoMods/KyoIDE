@@ -216,13 +216,13 @@ impl QemuAnathemaController {
 impl VmController for QemuAnathemaController {
     async fn state(&self) -> VmLifecycleState {
         let mut st = self.state.lock().await.clone();
-        if let VmLifecycleState::Running { ref ssh_endpoint, .. } = st {
-            if let Some(r) = self.running.lock().await.as_ref() {
-                st = VmLifecycleState::Running {
-                    ssh_endpoint: ssh_endpoint.clone(),
-                    uptime_s: r.started_at.elapsed().as_secs(),
-                };
-            }
+        if let VmLifecycleState::Running { ref ssh_endpoint, .. } = st
+            && let Some(r) = self.running.lock().await.as_ref()
+        {
+            st = VmLifecycleState::Running {
+                ssh_endpoint: ssh_endpoint.clone(),
+                uptime_s: r.started_at.elapsed().as_secs(),
+            };
         }
         st
     }

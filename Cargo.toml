@@ -85,7 +85,7 @@ thiserror = "2.0"
 anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-# Phase 5 (rotating file logs): tracing-appender = "0.2"
+tracing-appender = "0.2"
 
 # --- Phase 2: Editor engine, syntax highlighting, file tree & watcher ---
 ropey = "1.6.1"

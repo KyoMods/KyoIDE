@@ -1,18 +1,16 @@
 use crate::types::DeviceId;
 
-/// Tracks an active iOS 17+ CoreDeviceProxy / RemoteXPC tunnel session.
-/// Full tunnel handshake + DVT app launch is wired in Phase 3.
-#[derive(Debug)]
+/// Tracks a cached iOS 17+ CoreDeviceProxy / RemoteXPC tunnel record per device.
+/// Active software-tunnel handshakes and RSD service lookups run on demand inside
+/// `IdeviceManager` (`launch_app_via_rsd`) and invalidate when a device detaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelSession {
     pub udid: DeviceId,
     pub rsd_port: Option<u16>,
 }
 
 impl TunnelSession {
-    pub fn placeholder(udid: DeviceId) -> Self {
-        Self {
-            udid,
-            rsd_port: None,
-        }
+    pub fn new(udid: DeviceId, rsd_port: Option<u16>) -> Self {
+        Self { udid, rsd_port }
     }
 }

@@ -351,7 +351,7 @@ impl DeviceManager for IdeviceManager {
         let mut guard = self.tunnels.write().await;
         guard
             .entry(udid.clone())
-            .or_insert_with(|| Arc::new(TunnelSession::placeholder(udid.clone())));
+            .or_insert_with(|| Arc::new(TunnelSession::new(udid.clone(), None)));
         Ok(())
     }
 

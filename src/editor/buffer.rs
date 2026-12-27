@@ -35,6 +35,7 @@ impl Default for RopeBuffer {
 }
 
 impl RopeBuffer {
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Self {
         let line_ending = if text.contains("\r\n") {
             LineEnding::CrLf

@@ -101,7 +101,7 @@ impl SshConsoleView {
         if mods.control && !mods.alt && !mods.platform {
             if key.len() == 1 {
                 let b = key.as_bytes()[0].to_ascii_lowercase();
-                if (b'a'..=b'z').contains(&b) {
+                if b.is_ascii_lowercase() {
                     self.send_raw(vec![b - b'a' + 1], cx);
                     cx.stop_propagation();
                     return;

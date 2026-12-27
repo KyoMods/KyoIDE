@@ -60,6 +60,7 @@ pub fn parse_rfb_version(banner: &[u8]) -> Option<RfbVersion> {
 }
 
 /// Copies a 32-bpp BGRA `Raw` rectangle directly into `fb` (forcing alpha to 0xFF).
+#[allow(clippy::too_many_arguments)]
 pub fn apply_raw_rect_bgra(
     fb: &mut [u8],
     fb_w: usize,
@@ -92,6 +93,7 @@ pub fn apply_raw_rect_bgra(
 }
 
 /// Copies a rectangle within `fb` safely even when source and destination overlap.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_copy_rect_bgra(
     fb: &mut [u8],
     fb_w: usize,
@@ -747,7 +749,7 @@ mod tests {
         let mut fb = vec![0u8; 4 * 4 * 4];
         let pixel = [10u8, 20, 30, 0];
         apply_raw_rect_bgra(&mut fb, 4, 4, 1, 1, 1, 1, &pixel);
-        let idx = (1 * 4 + 1) * 4;
+        let idx = (4 + 1) * 4;
         assert_eq!(&fb[idx..idx + 4], &[10, 20, 30, 255]);
 
         apply_copy_rect_bgra(&mut fb, 4, 4, 1, 1, 2, 2, 1, 1);

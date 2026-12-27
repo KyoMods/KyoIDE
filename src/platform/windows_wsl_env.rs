@@ -53,6 +53,30 @@ impl WindowsWslEnvironment {
         cmd.args(&spec.args);
         cmd
     }
+
+    /// Launches the guest command via `wsl-exec-wrapper.sh` (or an equivalent inline
+    /// `setsid` fallback if the script has not been deployed into the distro yet) so
+    /// KyoIDE can reliably signal and kill the entire guest PGID inside WSL2.
+    fn build_wrapped_wsl_command(&self, spec: &CommandSpec, pgid_file: &str) -> Command {
+        let mut cmd = Command::new("wsl.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.arg("-d").arg(&self.distro_name);
+        if let Some(cwd) = &spec.cwd {
+            cmd.arg("--cd").arg(cwd.as_str());
+        }
+        cmd.args([
+            "--",
+            "sh",
+            "-c",
+            r#"W="$1"; P="$2"; shift 2; if [ -x "$W" ]; then exec "$W" "$P" "$@"; fi; mkdir -p "$(dirname "$P")"; printf '%s\n' "$$" > "$P"; if command -v setsid >/dev/null 2>&1; then exec setsid "$@"; else exec "$@"; fi"#,
+            "_",
+            self.wrapper_script_env_path.as_str(),
+            pgid_file,
+        ]);
+        cmd.arg(&spec.program);
+        cmd.args(&spec.args);
+        cmd
+    }
 }
 
 fn create_kill_on_close_job(child_handle: HANDLE) -> isize {
@@ -90,7 +114,7 @@ kvmw=0; [ -r /dev/kvm ] && [ -w /dev/kvm ] && kvmw=1
 xtool=0; command -v xtool >/dev/null 2>&1 && xtool=1
 swift=0; command -v swift >/dev/null 2>&1 && swift=1
 lsp=0; command -v sourcekit-lsp >/dev/null 2>&1 && lsp=1
-bazel=0; command -v bazel >/dev/null 2>&1 && bazel=1
+bazel=0; (command -v bazel >/dev/null 2>&1 || command -v bazelisk >/dev/null 2>&1) && bazel=1
 qemu=0; command -v qemu-system-x86_64 >/dev/null 2>&1 && qemu=1
 theos=0; { [ -n "$THEOS" ] && [ -d "$THEOS" ]; } || [ -d "$HOME/theos" ] && theos=1
 ip=$(hostname -I 2>/dev/null | awk '{print $1}')
@@ -178,7 +202,8 @@ printf "kvm=%s\nkvmw=%s\nxtool=%s\nswift=%s\nlsp=%s\nbazel=%s\nqemu=%s\ntheos=%s
         spec: CommandSpec,
         cancel: CancellationToken,
     ) -> KyoResult<SpawnedProcess> {
-        let mut cmd = self.build_wsl_command(&spec);
+        let pgid_file = format!("/tmp/kyoide-pgid-{}.pid", uuid::Uuid::new_v4());
+        let mut cmd = self.build_wrapped_wsl_command(&spec, &pgid_file);
         cmd.stdin(if spec.stdin_piped {
             Stdio::piped()
         } else {
@@ -199,7 +224,11 @@ printf "kvm=%s\nkvmw=%s\nxtool=%s\nswift=%s\nlsp=%s\nbazel=%s\nqemu=%s\ntheos=%s
             .map(|h| HANDLE(h as *mut _))
             .unwrap_or(HANDLE(std::ptr::null_mut()));
         let job = create_kill_on_close_job(raw_handle);
-        let supervisor = Arc::new(ProcessSupervisorHandle::from_windows_job(job));
+        let supervisor = Arc::new(ProcessSupervisorHandle::with_wsl_guest(
+            job,
+            self.distro_name.clone(),
+            pgid_file,
+        ));
 
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -270,7 +299,8 @@ printf "kvm=%s\nkvmw=%s\nxtool=%s\nswift=%s\nlsp=%s\nbazel=%s\nqemu=%s\ntheos=%s
             return Err(KyoError::Cancelled);
         }
 
-        let mut cmd = self.build_wsl_command(&spec);
+        let pgid_file = format!("/tmp/kyoide-pgid-{}.pid", uuid::Uuid::new_v4());
+        let mut cmd = self.build_wrapped_wsl_command(&spec, &pgid_file);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -287,7 +317,11 @@ printf "kvm=%s\nkvmw=%s\nxtool=%s\nswift=%s\nlsp=%s\nbazel=%s\nqemu=%s\ntheos=%s
             .map(|h| HANDLE(h as *mut _))
             .unwrap_or(HANDLE(std::ptr::null_mut()));
         let job = create_kill_on_close_job(raw_handle);
-        let supervisor = Arc::new(ProcessSupervisorHandle::from_windows_job(job));
+        let supervisor = Arc::new(ProcessSupervisorHandle::with_wsl_guest(
+            job,
+            self.distro_name.clone(),
+            pgid_file,
+        ));
 
         let stdin = child.stdin.take().ok_or_else(|| KyoError::Wsl {
             code: "WSL_NO_STDIN",

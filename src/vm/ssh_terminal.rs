@@ -438,6 +438,7 @@ pub async fn check_xcode_license_status(ssh: &SshBuildClient) -> XcodeLicenseSta
 /// Runs a raw interactive `ssh -tt` PTY session against the guest macOS VM.
 /// Streams unprocessed PTY bytes directly to `TermScreen` and forwards raw
 /// keystrokes straight to stdin (native `sudo` no-echo password entry).
+#[allow(clippy::too_many_arguments)]
 pub async fn run_ssh_terminal_session(
     host: String,
     port: u16,

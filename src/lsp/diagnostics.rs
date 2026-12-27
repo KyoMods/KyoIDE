@@ -110,10 +110,7 @@ pub fn is_suppressed_by_logos(
         return true;
     }
     let lower = message.to_ascii_lowercase();
-    if lower.contains("'%'") || lower.contains("unexpected '%'") {
-        return true;
-    }
-    false
+    lower.contains("'%'") || lower.contains("unexpected '%'")
 }
 
 pub fn ui_to_compiler_diagnostic(path: &HostPath, diag: &UiDiagnostic) -> ParsedCompilerDiagnostic {

@@ -388,8 +388,8 @@ mod tests {
     #[test]
     fn recommended_resources_stay_within_sane_bounds() {
         let (cores, ram) = recommended_cpu_ram();
-        assert!(cores >= 2 && cores <= 8);
-        assert!(ram >= MIN_VM_MEMORY_GB && ram <= 16);
-        assert!(RECOMMENDED_VM_DISK_GB >= MIN_VM_DISK_GB);
+        assert!((2..=8).contains(&cores));
+        assert!((MIN_VM_MEMORY_GB..=16).contains(&ram));
+        const { assert!(RECOMMENDED_VM_DISK_GB >= MIN_VM_DISK_GB) };
     }
 }

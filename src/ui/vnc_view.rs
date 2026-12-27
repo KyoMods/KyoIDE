@@ -292,11 +292,13 @@ impl VncView {
         // Type host clipboard directly into guest macOS so paste works without any guest agent.
         if (mods.control || mods.platform) && key.eq_ignore_ascii_case("v") {
             // Release held modifiers synchronously so `d` in pasted text never triggers Ctrl+D EOF.
-            let mut cleared = Modifiers::default();
-            cleared.shift = false;
-            cleared.control = false;
-            cleared.alt = false;
-            cleared.platform = false;
+            let cleared = Modifiers {
+                shift: false,
+                control: false,
+                alt: false,
+                platform: false,
+                ..Modifiers::default()
+            };
             self.sync_modifiers(&cleared);
             self.paste_clipboard(cx);
             cx.stop_propagation();

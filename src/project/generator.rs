@@ -324,9 +324,7 @@ fn render_template_files(spec: &NewProjectSpec) -> Vec<(String, String)> {
             ),
             (
                 format!("Sources/{module}/AppDelegate.swift"),
-                format!(
-                    "import UIKit\n\n@main\nfinal class AppDelegate: UIResponder, UIApplicationDelegate {{\n    var window: UIWindow?\n\n    func application(\n        _ application: UIApplication,\n        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?\n    ) -> Bool {{\n        let window = UIWindow(frame: UIScreen.main.bounds)\n        window.rootViewController = ViewController()\n        window.makeKeyAndVisible()\n        self.window = window\n        return true\n    }}\n}}\n"
-                ),
+                "import UIKit\n\n@main\nfinal class AppDelegate: UIResponder, UIApplicationDelegate {\n    var window: UIWindow?\n\n    func application(\n        _ application: UIApplication,\n        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?\n    ) -> Bool {\n        let window = UIWindow(frame: UIScreen.main.bounds)\n        window.rootViewController = ViewController()\n        window.makeKeyAndVisible()\n        self.window = window\n        return true\n    }\n}\n".to_owned(),
             ),
             (
                 format!("Sources/{module}/ViewController.swift"),

@@ -9,13 +9,38 @@ use kyo_ide::app::tokio_bridge::GlobalTokio;
 use kyo_ide::assets::Assets;
 use kyo_ide::ui::workspace::WorkspaceView;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::prelude::*;
 
-fn init_tracing() {
+fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+    let stderr_layer = tracing_subscriber::fmt::layer().with_target(false);
+
+    let file_setup = directories::ProjectDirs::from("com", "kyoide", "KyoIDE").and_then(|dirs| {
+        let log_dir = dirs.data_local_dir().join("logs");
+        std::fs::create_dir_all(&log_dir).ok()?;
+        let file_appender = tracing_appender::rolling::daily(log_dir, "kyo-ide.log");
+        let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+        Some((non_blocking, guard))
+    });
+
+    if let Some((non_blocking, guard)) = file_setup {
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_target(true)
+            .with_writer(non_blocking);
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(stderr_layer)
+            .with(file_layer)
+            .try_init();
+        Some(guard)
+    } else {
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(stderr_layer)
+            .try_init();
+        None
+    }
 }
 
 fn main() {
@@ -32,7 +57,7 @@ fn main() {
         return;
     }
 
-    init_tracing();
+    let _log_guard = init_tracing();
 
     gpui_platform::application()
         .with_assets(Assets)

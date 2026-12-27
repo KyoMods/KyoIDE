@@ -108,9 +108,7 @@ impl Render for SidebarTreeView {
                             .cursor_pointer()
                             .font(font.clone())
                             .text_size(px(12.5))
-                            .text_color(if is_sel {
-                                theme.text_primary
-                            } else if is_dir {
+                            .text_color(if is_sel || is_dir {
                                 theme.text_primary
                             } else {
                                 theme.text_secondary

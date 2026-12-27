@@ -2696,6 +2696,7 @@ impl WorkspaceView {
                 cx.notify();
             }
             WslWizardEvent::Inspect => this.inspect_wsl(cx),
+            WslWizardEvent::ImportRootfs => this.import_wsl_rootfs(cx),
             WslWizardEvent::PatchWslConfig => this.patch_wslconfig(cx),
             WslWizardEvent::ShutdownWsl => this.shutdown_wsl(cx),
         });
@@ -2920,6 +2921,91 @@ impl WorkspaceView {
                             Ok(Err(err)) => m.message = Some(err.to_string()),
                             Err(err) => m.message = Some(err.to_string()),
                         }
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn import_wsl_rootfs(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select WSL2 rootfs archive (.tar / .tar.gz / .tar.zst)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = rx.await else {
+                return;
+            };
+            let Some(archive_path) = paths.pop() else {
+                return;
+            };
+            let setup = this.update(cx, |ws, cx| {
+                if let Some(ref modal) = ws.wsl_wizard {
+                    modal.update(cx, |m, cx| {
+                        m.busy = true;
+                        m.message = Some("Starting rootfs import...".to_owned());
+                        cx.notify();
+                    });
+                }
+                let s = cx.global::<AppState>();
+                let install_dir = s
+                    .config
+                    .wsl_rootfs_dir
+                    .clone()
+                    .unwrap_or_else(|| s.config_dir().join("wsl").join(&s.config.wsl_distro_name));
+                (
+                    Arc::clone(&s.wsl_bootstrap),
+                    s.config.wsl_distro_name.clone(),
+                    install_dir,
+                    Arc::clone(&s.cancellations),
+                )
+            });
+            let Ok((svc, distro, install_dir, cancels)) = setup else {
+                return;
+            };
+            let (_, cancel) = cancels.replace_slot(TaskSlot::WslBootstrap);
+            let (prog_tx, prog_rx) = flume::bounded::<String>(32);
+
+            let this_prog = this.clone();
+            let mut prog_cx = cx.clone();
+            let prog_task = cx.spawn(async move |_| {
+                while let Ok(msg) = prog_rx.recv_async().await {
+                    let alive = this_prog.update(&mut prog_cx, |ws, cx| {
+                        if let Some(ref modal) = ws.wsl_wizard {
+                            modal.update(cx, |m, cx| {
+                                m.message = Some(msg);
+                                cx.notify();
+                            });
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let archive = HostPath(archive_path);
+            let task = cx.update(|cx| {
+                GlobalTokio::spawn(cx, async move {
+                    svc.import_distro(&distro, &install_dir, &archive, None, prog_tx, cancel)
+                        .await
+                })
+            });
+            let outcome = task.await;
+            drop(prog_task);
+            let _ = this.update(cx, |ws, cx| {
+                if let Some(ref modal) = ws.wsl_wizard {
+                    modal.update(cx, |m, cx| {
+                        m.busy = false;
+                        m.message = Some(match outcome {
+                            Ok(Ok(())) => "WSL2 rootfs import completed.".to_owned(),
+                            Ok(Err(err)) => err.to_string(),
+                            Err(err) => err.to_string(),
+                        });
                         cx.notify();
                     });
                 }
@@ -3167,6 +3253,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn schedule_lsp_did_change(
         &mut self,
         doc_id: DocumentId,
