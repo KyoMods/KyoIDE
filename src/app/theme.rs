@@ -9,13 +9,13 @@ use serde::{Deserialize, Serialize};
 use crate::app::fonts::{FontChoice, detect_mono_family};
 
 /// Selectable dark color themes tuned for long coding sessions.
-/// Defaults to Zed's One Dark palette while preserving Scarlet's cold-graphite option.
+/// Defaults to Zed's One Dark palette while preserving the Linear cold-graphite option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ColorThemeId {
     #[default]
     ZedOneDark,
-    ScarletGraphite,
+    Linear,
     AyuDark,
     TokyoNight,
     GruvboxDark,
@@ -24,7 +24,7 @@ pub enum ColorThemeId {
 impl ColorThemeId {
     pub const ALL: [Self; 5] = [
         Self::ZedOneDark,
-        Self::ScarletGraphite,
+        Self::Linear,
         Self::AyuDark,
         Self::TokyoNight,
         Self::GruvboxDark,
@@ -33,7 +33,7 @@ impl ColorThemeId {
     pub fn id(self) -> &'static str {
         match self {
             Self::ZedOneDark => "zed-one-dark",
-            Self::ScarletGraphite => "scarlet-graphite",
+            Self::Linear => "linear",
             Self::AyuDark => "ayu-dark",
             Self::TokyoNight => "tokyo-night",
             Self::GruvboxDark => "gruvbox-dark",
@@ -43,16 +43,26 @@ impl ColorThemeId {
     pub fn label(self) -> &'static str {
         match self {
             Self::ZedOneDark => "Zed One Dark",
-            Self::ScarletGraphite => "Scarlet Graphite",
+            Self::Linear => "Linear",
             Self::AyuDark => "Ayu Dark",
             Self::TokyoNight => "Tokyo Night",
             Self::GruvboxDark => "Gruvbox Dark",
         }
     }
 
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::ZedOneDark => "Balanced slate dark",
+            Self::Linear => "Cold neutral graphite",
+            Self::AyuDark => "Deep navy & amber",
+            Self::TokyoNight => "Cool indigo night",
+            Self::GruvboxDark => "Warm retro charcoal",
+        }
+    }
+
     pub fn from_id(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "scarlet-graphite" | "scarlet" => Self::ScarletGraphite,
+            "linear" | "scarlet-graphite" | "scarlet" => Self::Linear,
             "ayu-dark" | "ayu" => Self::AyuDark,
             "tokyo-night" | "tokyonight" => Self::TokyoNight,
             "gruvbox-dark" | "gruvbox" => Self::GruvboxDark,
@@ -126,7 +136,7 @@ impl Theme {
     pub fn from_id(id: ColorThemeId) -> Self {
         match id {
             ColorThemeId::ZedOneDark => Self::zed_one_dark(),
-            ColorThemeId::ScarletGraphite => Self::scarlet_graphite(),
+            ColorThemeId::Linear => Self::linear(),
             ColorThemeId::AyuDark => Self::ayu_dark(),
             ColorThemeId::TokyoNight => Self::tokyo_night(),
             ColorThemeId::GruvboxDark => Self::gruvbox_dark(),
@@ -187,9 +197,9 @@ impl Theme {
         }
     }
 
-    pub fn scarlet_graphite() -> Self {
+    pub fn linear() -> Self {
         Self {
-            id: ColorThemeId::ScarletGraphite,
+            id: ColorThemeId::Linear,
             bg_window: rgb(0x141417),
             bg_canvas: rgb(0x0F0F11),
             bg_sidebar: rgb(0x131316),
@@ -438,7 +448,7 @@ impl Fonts {
         let choice = if available.contains(&wanted) {
             wanted
         } else {
-            *available.first().unwrap_or(&FontChoice::Onest)
+            *available.first().unwrap_or(&FontChoice::IbmPlexSans)
         };
         Self {
             choice,
@@ -474,14 +484,28 @@ impl Fonts {
     }
 
     pub fn mono(&self, weight: FontWeight) -> Font {
+        self.mono_for(&self.mono, weight)
+    }
+
+    pub fn mono_for(&self, family: impl Into<SharedString>, weight: FontWeight) -> Font {
         let features = if self.ligatures {
             FontFeatures(Arc::new(vec![("calt".to_owned(), 1), ("liga".to_owned(), 1)]))
         } else {
             FontFeatures(Arc::new(vec![("calt".to_owned(), 0), ("liga".to_owned(), 0)]))
         };
         Font {
-            family: self.mono.clone(),
+            family: family.into(),
             features,
+            fallbacks: None,
+            weight,
+            style: FontStyle::Normal,
+        }
+    }
+
+    pub fn ui_for(choice: FontChoice, weight: FontWeight) -> Font {
+        Font {
+            family: choice.into(),
+            features: FontFeatures::default(),
             fallbacks: None,
             weight,
             style: FontStyle::Normal,

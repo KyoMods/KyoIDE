@@ -1,11 +1,10 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Animation, AnimationExt, AppContext, Context, Entity, EventEmitter, Focusable, FontWeight,
-    Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, PathPromptOptions, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, ease_out_quint, px,
+    AppContext, Context, Entity, EventEmitter, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, PathPromptOptions, Render, StatefulInteractiveElement,
+    Styled, Subscription, Window, div, px, relative,
 };
 
 use crate::app::app_state::AppState;
@@ -23,8 +22,7 @@ pub enum NewProjectModalEvent {
     Create(NewProjectSpec),
 }
 
-/// JetBrains-style two-column New Project dialog rendered in Scarlet's overlay grammar.
-/// Uses a gentle opacity-only entrance when opened by pointer; keyboard-triggered open is instant.
+/// JetBrains-style two-column New Project dialog rendered in Linear's overlay grammar.
 pub struct NewProjectModal {
     template: ProjectTemplate,
     name_input: Entity<TextInput>,
@@ -38,14 +36,13 @@ pub struct NewProjectModal {
     error_message: Option<String>,
     creating: bool,
     needs_focus: bool,
-    animate_entrance: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl NewProjectModal {
     pub fn new(
         initial_template: ProjectTemplate,
-        animate_entrance: bool,
+        _animate_entrance: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let default_dir = default_projects_dir().to_lossy_string();
@@ -91,7 +88,6 @@ impl NewProjectModal {
             error_message: None,
             creating: false,
             needs_focus: true,
-            animate_entrance,
             _subscriptions: subscriptions,
         }
     }
@@ -442,7 +438,9 @@ impl Render for NewProjectModal {
             .flex()
             .flex_col()
             .w(px(820.0))
+            .max_w(relative(0.92))
             .h(px(540.0))
+            .max_h(relative(0.88))
             .rounded(theme.radius_lg())
             .bg(theme.bg_overlay)
             .border_1()
@@ -506,13 +504,15 @@ impl Render for NewProjectModal {
                     )
                     .child(
                         div()
+                            .id("np-form-scroll")
                             .flex_1()
-                            .h_full()
+                            .min_w_0()
+                            .min_h_0()
                             .p(px(24.0))
                             .flex()
                             .flex_col()
                             .gap(px(16.0))
-                            .overflow_hidden()
+                            .overflow_y_scroll()
                             .child(
                                 div()
                                     .flex()
@@ -664,10 +664,10 @@ impl Render for NewProjectModal {
                     ),
             );
 
-        let scrim = div()
+        div()
             .id("new-project-scrim")
-            .absolute()
-            .inset_0()
+            .w_full()
+            .h_full()
             .occlude()
             .flex()
             .items_center()
@@ -676,18 +676,7 @@ impl Render for NewProjectModal {
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
                 cx.emit(NewProjectModalEvent::Cancel);
             }))
-            .child(card);
-
-        if self.animate_entrance {
-            scrim
-                .with_animation(
-                    "new-project-enter",
-                    Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
-                    |el, t| el.opacity(t),
-                )
-                .into_any_element()
-        } else {
-            scrim.into_any_element()
-        }
+            .child(card)
+            .into_any_element()
     }
 }

@@ -16,7 +16,7 @@ pub enum CommandPaletteEvent {
 }
 
 /// Instant (0ms, keyboard-first) Command Palette / Quick Open (`Ctrl+P`)
-/// styled 1:1 after Scarlet's floating overlay card.
+/// styled after Linear's floating overlay card.
 pub struct CommandPaletteView {
     query_input: Entity<TextInput>,
     files: Vec<HostPath>,

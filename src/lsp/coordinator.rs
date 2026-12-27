@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::editor::logos::LogosSourceMap;
 use crate::editor::syntax::LanguageId;
+use crate::lsp::builtin;
 use crate::lsp::client::{LspClient, LspNotification, LspStatus, StdioLspClient};
 use crate::lsp::diagnostics::DiagnosticStore;
 use crate::lsp::registry::{
@@ -277,7 +278,20 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
                             continue;
                         }
                         let Some((kind, binary)) = select_server_for_language(language, &available) else {
-                            let _ = ui_tx.send_async(UiEvent::LspStatusChanged(LspStatus::Unavailable)).await;
+                            // Fall back to the zero-dependency built-in LSP engine.
+                            let _ = ui_tx.send_async(UiEvent::LspServerStatusChanged {
+                                server_id: builtin::BUILTIN_SERVER_ID,
+                                status: LspStatus::Ready,
+                            }).await;
+                            let _ = ui_tx.send_async(UiEvent::LspStatusChanged(LspStatus::Ready)).await;
+                            let items = builtin::diagnose(&path, language, &text);
+                            let filtered = store.publish(path.clone(), items);
+                            let _ = ui_tx
+                                .send_async(UiEvent::LspDiagnosticsUpdated {
+                                    path,
+                                    diagnostics: filtered,
+                                })
+                                .await;
                             continue;
                         };
                         doc_server.insert(path.clone(), kind);
@@ -316,6 +330,15 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
                                 }]
                             };
                             let _ = slot.client.did_change(&path, version, changes).await;
+                        } else if enabled && let Some(snap) = open_docs.get(&path) {
+                            let items = builtin::diagnose(&path, snap.language, &snap.text);
+                            let filtered = store.publish(path.clone(), items);
+                            let _ = ui_tx
+                                .send_async(UiEvent::LspDiagnosticsUpdated {
+                                    path,
+                                    diagnostics: filtered,
+                                })
+                                .await;
                         }
                     }
                     LspCmd::DidSave { path } => {
@@ -353,6 +376,9 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
                                 let items = c.completion(&path, position).await.unwrap_or_default();
                                 let _ = reply.send_async(items).await;
                             });
+                        } else if enabled && let Some(snap) = open_docs.get(&path) {
+                            let items = builtin::complete(snap.language, &snap.text, position);
+                            let _ = reply.send_async(items).await;
                         } else {
                             let _ = reply.send_async(Vec::new()).await;
                         }
@@ -368,6 +394,9 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
                                 let hover = c.hover(&path, position).await.ok().flatten();
                                 let _ = reply.send_async(hover).await;
                             });
+                        } else if enabled && let Some(snap) = open_docs.get(&path) {
+                            let hover = builtin::hover(snap.language, &snap.text, position);
+                            let _ = reply.send_async(hover).await;
                         } else {
                             let _ = reply.send_async(None).await;
                         }
@@ -383,6 +412,9 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
                                 let locs = c.goto_definition(&path, position).await.unwrap_or_default();
                                 let _ = reply.send_async(locs).await;
                             });
+                        } else if enabled && let Some(snap) = open_docs.get(&path) {
+                            let locs = builtin::goto_definition(&path, &snap.text, position);
+                            let _ = reply.send_async(locs).await;
                         } else {
                             let _ = reply.send_async(Vec::new()).await;
                         }
@@ -398,6 +430,9 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
                                 let edits = c.format(&path, tab_size).await.unwrap_or_default();
                                 let _ = reply.send_async(edits).await;
                             });
+                        } else if enabled && let Some(snap) = open_docs.get(&path) {
+                            let edits = builtin::format(snap.language, &snap.text);
+                            let _ = reply.send_async(edits).await;
                         } else {
                             let _ = reply.send_async(Vec::new()).await;
                         }

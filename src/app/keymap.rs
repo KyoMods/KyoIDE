@@ -2,13 +2,15 @@ use gpui::{App, KeyBinding};
 
 use crate::app::actions::{
     ClearActiveLog, CloseActiveTab, CycleBuildProfile, DismissOverlay, NewProject, OpenProject,
-    Quit, RefreshDevices, RunProject, SaveFile, StopActiveTask, ToggleBottomPanel,
-    ToggleCommandPalette, ToggleSyslog,
+    OpenSettings, Quit, RefreshDevices, RunProject, SaveFile, StopActiveTask, ToggleBottomPanel,
+    ToggleCommandPalette, ToggleSidebar, ToggleSyslog,
 };
 
 pub fn register_default_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-j", ToggleBottomPanel, None),
         KeyBinding::new("ctrl-r", RunProject, None),
         KeyBinding::new("ctrl-.", StopActiveTask, None),

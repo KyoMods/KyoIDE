@@ -13,7 +13,7 @@ pub enum ButtonVariant {
     Ghost,
 }
 
-/// Shared control following Scarlet's quiet fill grammar:
+/// Shared control following Linear's quiet fill grammar:
 /// secondary controls use borderless `badge` wash; the single accent stays
 /// reserved for the primary action.
 type ButtonClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -146,7 +146,7 @@ impl RenderOnce for Button {
     }
 }
 
-/// Matte square well matching Scarlet's `Artwork` slot — used for monochrome
+/// Matte square well used for monochrome
 /// template icons and project monograms so rows share one calm visual weight.
 #[derive(IntoElement)]
 pub struct Well {
@@ -304,7 +304,7 @@ impl RenderOnce for MetaPill {
     }
 }
 
-/// Scarlet-style ruled key/value table row.
+/// Linear-style ruled key/value table row.
 #[derive(IntoElement)]
 pub struct MetaRow {
     label: SharedString,

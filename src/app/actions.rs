@@ -8,6 +8,7 @@ actions!(
         ToggleSyslog,
         ClearActiveLog,
         ToggleBottomPanel,
+        ToggleSidebar,
         CycleBuildProfile,
         RunProject,
         StopActiveTask,

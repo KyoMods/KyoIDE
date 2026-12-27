@@ -91,9 +91,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             schema_version: 1,
-            theme: "Onest".to_owned(),
+            theme: "IBM Plex Sans".to_owned(),
             color_theme: default_color_theme(),
-            editor_font_family: "Adwaita Mono".to_owned(),
+            editor_font_family: "Lilex".to_owned(),
             editor_font_size: 14.0,
             editor_line_height: default_line_height(),
             tab_size: 4,

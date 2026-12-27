@@ -148,6 +148,24 @@ impl LspServerKind {
         }
     }
 
+    pub const fn install_hint(self) -> &'static str {
+        match self {
+            Self::SourceKit => "Install Swift toolchain (includes sourcekit-lsp)",
+            Self::Clangd => "sudo pacman -S clang  # or apt install clangd",
+            Self::RustAnalyzer => "rustup component add rust-analyzer",
+            Self::Starlark => "cargo install --git https://github.com/withered-magic/starpls starpls",
+            Self::Bash => "npm i -g bash-language-server",
+            Self::Taplo => "cargo install taplo-cli --locked",
+            Self::Json => "npm i -g vscode-langservers-extracted",
+            Self::Yaml => "npm i -g yaml-language-server",
+            Self::Python => "npm i -g pyright  # or pip install python-lsp-server",
+            Self::TypeScript => "npm i -g typescript-language-server typescript",
+            Self::Go => "go install golang.org/x/tools/gopls@latest",
+            Self::Zig => "sudo pacman -S zls",
+            Self::Lua => "sudo pacman -S lua-language-server",
+        }
+    }
+
     pub const fn candidates_for_language(lang: LanguageId) -> &'static [Self] {
         match lang {
             LanguageId::Swift => &[Self::SourceKit],

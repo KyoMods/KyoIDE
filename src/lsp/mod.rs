@@ -1,3 +1,4 @@
+pub mod builtin;
 pub mod client;
 pub mod coordinator;
 pub mod diagnostics;

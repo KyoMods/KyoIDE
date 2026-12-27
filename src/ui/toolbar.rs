@@ -13,6 +13,7 @@ use crate::ui::window_drag::start_window_drag;
 #[derive(Debug, Clone)]
 pub enum ToolbarEvent {
     BackToWelcome,
+    ToggleSidebar,
     NewProject,
     SelectProfile(BuildProfile),
     SetBazelRemote(bool),
@@ -25,13 +26,14 @@ pub enum ToolbarEvent {
     StopClicked,
 }
 
-/// Custom 38px client-side titlebar matching Scarlet's flat graphite chrome.
+/// Custom 36px client-side titlebar matching Linear's flat graphite chrome.
 pub struct ToolbarView {
     pub active_project_name: Option<String>,
     pub active_project_kind: ProjectKind,
     pub active_profile: BuildProfile,
     pub bazel_remote_in_vm: bool,
     pub syslog_active: bool,
+    pub sidebar_visible: bool,
     pub device_picker: Entity<DevicePickerView>,
 }
 
@@ -43,6 +45,7 @@ impl ToolbarView {
             active_profile: BuildProfile::Xtool,
             bazel_remote_in_vm: false,
             syslog_active: false,
+            sidebar_visible: true,
             device_picker,
         }
     }
@@ -110,6 +113,7 @@ impl Render for ToolbarView {
                             ),
                     )
                     .child(if let Some(proj_name) = &self.active_project_name {
+                        let sb_on = self.sidebar_visible;
                         div()
                             .flex()
                             .items_center()
@@ -133,6 +137,34 @@ impl Render for ToolbarView {
                                         cx.emit(ToolbarEvent::BackToWelcome);
                                     }))
                                     .child(proj_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("title-sidebar-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.0))
+                                    .rounded(theme.radius_sm())
+                                    .bg(if sb_on {
+                                        theme.bg_selected.into()
+                                    } else {
+                                        Hsla::transparent_black()
+                                    })
+                                    .hover(move |s| s.bg(hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ToolbarEvent::ToggleSidebar);
+                                    }))
+                                    .child(icon(
+                                        Icon::PanelLeft,
+                                        14.0,
+                                        if sb_on {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_muted
+                                        },
+                                    )),
                             )
                             .into_any_element()
                     } else {

@@ -6,7 +6,6 @@ use gpui::{
 };
 
 use crate::app::app_state::AppState;
-use crate::app::fonts::FontChoice;
 use crate::assets::APP_ICON_RESOURCE;
 use crate::device::manager::DeviceInfo;
 use crate::platform::environment::EnvCapabilities;
@@ -15,7 +14,7 @@ use crate::project::generator::{
 };
 use crate::types::{DeviceId, HostPath};
 use crate::ui::components::{Button, ButtonVariant, Keycap, MetaPill, MetaRow, SectionLabel, Well};
-use crate::ui::icon::{Icon, icon};
+use crate::ui::icon::Icon;
 use crate::ui::text_input::{TextInput, TextInputEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,10 +42,11 @@ pub enum WelcomeEvent {
     RemoveRecent(HostPath),
     StreamSyslog(DeviceId),
     RefreshDevices,
+    OpenSettings,
 }
 
-/// Flat cold-graphite Welcome screen following Scarlet's ruled-list grammar:
-/// no greeting hero, no rainbow icon boxes, no nested card grids, no duplicate brand block.
+/// JetBrains-style flat Welcome screen:
+/// Recent projects, Open, and New project (templates live inside the centered New Project modal).
 pub struct WelcomeView {
     pub section: WelcomeSection,
     pub env_caps: EnvCapabilities,
@@ -71,16 +71,6 @@ impl WelcomeView {
             mux_error: None,
             search_input,
             _subscriptions: vec![sub],
-        }
-    }
-
-    fn template_icon(tpl: ProjectTemplate) -> Icon {
-        match tpl {
-            ProjectTemplate::XtoolSwiftUI => Icon::Code,
-            ProjectTemplate::XtoolUiKit => Icon::Smartphone,
-            ProjectTemplate::TheosTweak => Icon::Terminal,
-            ProjectTemplate::AnathemaXcode => Icon::Cpu,
-            ProjectTemplate::BazelIos => Icon::Layers,
         }
     }
 }
@@ -134,8 +124,12 @@ impl Render for WelcomeView {
                     .hover(move |s| s.bg(row_hover))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.section = sec;
-                        cx.notify();
+                        if sec == WelcomeSection::Settings {
+                            cx.emit(WelcomeEvent::OpenSettings);
+                        } else {
+                            this.section = sec;
+                            cx.notify();
+                        }
                     }))
                     .child(
                         div()
@@ -169,16 +163,43 @@ impl Render for WelcomeView {
                     })
                     .collect();
 
-                let filtered_templates: Vec<ProjectTemplate> = ProjectTemplate::ALL
-                    .into_iter()
-                    .filter(|tpl| {
-                        query.is_empty()
-                            || tpl.title().to_lowercase().contains(&query)
-                            || tpl.subtitle().to_lowercase().contains(&query)
-                    })
-                    .collect();
-
-                let recent_section = (!filtered_recent.is_empty()).then(|| {
+                let recent_section = if filtered_recent.is_empty() {
+                    div()
+                        .py(px(36.0))
+                        .px(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .rounded(theme.radius_sm())
+                        .bg(theme.bg_inset)
+                        .border_1()
+                        .border_color(theme.border_hairline)
+                        .child(
+                            div()
+                                .font(fonts.ui(FontWeight::MEDIUM))
+                                .text_size(px(13.0))
+                                .text_color(theme.text_secondary)
+                                .child(if query.is_empty() {
+                                    "No recent projects"
+                                } else {
+                                    "No matching projects"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .font(fonts.ui(FontWeight::NORMAL))
+                                .text_size(px(11.5))
+                                .text_color(theme.text_muted)
+                                .child(if query.is_empty() {
+                                    "Click New project to choose a template, or Open an existing folder."
+                                } else {
+                                    "Try a different search query or open a folder."
+                                }),
+                        )
+                        .into_any_element()
+                } else {
                     let rows = filtered_recent.into_iter().enumerate().map(|(idx, path)| {
                         let name = path
                             .as_path()
@@ -198,8 +219,8 @@ impl Render for WelcomeView {
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
-                            .h(px(44.0))
-                            .px(px(8.0))
+                            .h(px(48.0))
+                            .px(px(10.0))
                             .rounded(theme.radius_sm())
                             .when(idx > 0, |el| {
                                 el.border_t_1().border_color(theme.border_hairline)
@@ -218,7 +239,7 @@ impl Render for WelcomeView {
                                     .gap(px(10.0))
                                     .min_w_0()
                                     .flex_1()
-                                    .child(Well::monogram(28.0, project_monogram(kind)))
+                                    .child(Well::monogram(30.0, project_monogram(kind)))
                                     .child(
                                         div()
                                             .flex()
@@ -279,79 +300,16 @@ impl Render for WelcomeView {
                         .gap(px(6.0))
                         .child(div().px(px(8.0)).child(SectionLabel::new("Recent")))
                         .child(div().flex().flex_col().children(rows))
-                });
-
-                let template_rows = filtered_templates.into_iter().enumerate().map(|(idx, tpl)| {
-                    let entity = self_entity.clone();
-                    div()
-                        .id(("tpl-row", idx))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .h(px(44.0))
-                        .px(px(8.0))
-                        .rounded(theme.radius_sm())
-                        .when(idx > 0, |el| {
-                            el.border_t_1().border_color(theme.border_hairline)
-                        })
-                        .hover(move |s| s.bg(hover))
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| {
-                            entity.update(cx, |_, cx| {
-                                cx.emit(WelcomeEvent::NewProjectRequested(tpl));
-                            });
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .min_w_0()
-                                .flex_1()
-                                .child(Well::icon(28.0, Self::template_icon(tpl)))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .min_w_0()
-                                        .gap(px(1.0))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font(fonts.ui(FontWeight::MEDIUM))
-                                                .text_size(px(13.0))
-                                                .text_color(theme.text_primary)
-                                                .child(tpl.title()),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font(fonts.ui(FontWeight::NORMAL))
-                                                .text_size(px(11.0))
-                                                .text_color(theme.text_muted)
-                                                .child(tpl.subtitle()),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .flex_shrink_0()
-                                .child(MetaPill::new(tpl.profile().label()))
-                                .child(icon(Icon::ChevronRight, 13.0, theme.text_muted)),
-                        )
-                });
+                        .into_any_element()
+                };
 
                 div()
                     .id("welcome-projects-scroll")
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(24.0))
-                    .p(px(24.0))
+                    .gap(px(20.0))
+                    .p(px(28.0))
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(
@@ -408,18 +366,7 @@ impl Render for WelcomeView {
                                     ),
                             ),
                     )
-                    .when_some(recent_section, |el, section| {
-                        el.child(div().max_w(px(760.0)).child(section))
-                    })
-                    .child(
-                        div()
-                            .max_w(px(760.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(div().px(px(8.0)).child(SectionLabel::new("Templates")))
-                            .child(div().flex().flex_col().children(template_rows)),
-                    )
+                    .child(div().max_w(px(760.0)).child(recent_section))
                     .into_any_element()
             }
             WelcomeSection::Devices => {
@@ -646,105 +593,41 @@ impl Render for WelcomeView {
                     .child(div().max_w(px(520.0)).children(rows))
                     .into_any_element()
             }
-            WelcomeSection::Settings => {
-                let current_font = fonts.choice;
-                let font_buttons = FontChoice::ALL.into_iter().map(|choice| {
-                    let active = current_font == choice;
-                    let bg: Hsla = if active {
-                        theme.bg_selected.into()
-                    } else {
-                        theme.bg_badge.into()
-                    };
+            WelcomeSection::Settings => div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.0))
+                .p(px(24.0))
+                .child(
                     div()
-                        .id(("font-choice", choice as usize))
-                        .px(px(10.0))
-                        .h(px(26.0))
-                        .flex()
-                        .items_center()
-                        .rounded(theme.radius_sm())
-                        .bg(bg)
-                        .hover(move |s| s.bg(hover))
+                        .size(px(40.0))
+                        .rounded(px(9.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgba(0xFFFFFF18))
+                        .child(img(APP_ICON_RESOURCE).size_full()),
+                )
+                .child(
+                    div()
                         .font(fonts.ui(FontWeight::MEDIUM))
-                        .text_size(px(12.0))
-                        .text_color(if active {
-                            theme.text_primary
-                        } else {
-                            theme.text_secondary
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.global_mut::<AppState>().set_ui_font(choice);
-                            cx.notify();
-                        }))
-                        .child(choice.family())
-                });
-
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.0))
-                    .p(px(24.0))
-                    .child(
-                        div()
-                            .font(fonts.ui(FontWeight::SEMIBOLD))
-                            .text_size(px(18.0))
-                            .text_color(theme.text_primary)
-                            .child("Settings"),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(520.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.0))
-                                    .pb(px(12.0))
-                                    .border_b_1()
-                                    .border_color(theme.border_hairline)
-                                    .child(
-                                        div()
-                                            .size(px(44.0))
-                                            .flex_shrink_0()
-                                            .rounded(px(10.0))
-                                            .overflow_hidden()
-                                            .border_1()
-                                            .border_color(rgba(0xFFFFFF18))
-                                            .child(img(APP_ICON_RESOURCE).size_full()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .font(fonts.ui(FontWeight::SEMIBOLD))
-                                                    .text_size(px(14.0))
-                                                    .text_color(theme.text_primary)
-                                                    .child("KyoIDE"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font(fonts.ui(FontWeight::NORMAL))
-                                                    .text_size(px(11.5))
-                                                    .text_color(theme.text_muted)
-                                                    .child("Native iOS IDE"),
-                                            ),
-                                    ),
-                            )
-                            .child(div().pt(px(4.0)).child(SectionLabel::new("Typeface")))
-                            .child(div().flex().gap(px(8.0)).children(font_buttons))
-                            .child(div().h(px(8.0)))
-                            .child(MetaRow::new("Monospace", fonts.mono.clone()).undivided())
-                            .child(MetaRow::new("Version", "0.1.0")),
-                    )
-                    .into_any_element()
-            }
+                        .text_size(px(13.0))
+                        .text_color(theme.text_secondary)
+                        .child("Preferences open in the unified Settings window."),
+                )
+                .child(
+                    Button::new("welcome-open-settings")
+                        .variant(ButtonVariant::Primary)
+                        .label("Open Settings")
+                        .on_click(move |_, _, cx| {
+                            self_entity.update(cx, |_, cx| {
+                                cx.emit(WelcomeEvent::OpenSettings);
+                            });
+                        }),
+                )
+                .into_any_element(),
         };
 
         div()
@@ -753,7 +636,7 @@ impl Render for WelcomeView {
             .min_h_0()
             .bg(theme.bg_canvas)
             .child(
-                // Flat 220px Scarlet-style sidebar (starts straight with Search + rows, no duplicate logo)
+                // Flat Linear-style sidebar (starts straight with Search + rows, no duplicate logo)
                 div()
                     .w(px(theme.sidebar_width))
                     .h_full()

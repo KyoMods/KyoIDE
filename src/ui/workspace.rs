@@ -4,14 +4,16 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, PathPromptOptions, Render, Styled, Subscription, Window, div, px,
+    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, Styled,
+    Subscription, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowHandle, WindowOptions, div, px, size,
 };
 
 use crate::app::actions::{
     BackToWelcome, ClearActiveLog, CloseActiveTab, CycleBuildProfile, DismissOverlay, NewProject,
     OpenProject, OpenSettings, Quit, RefreshDevices, RunProject, SaveFile, StopActiveTask,
-    ToggleBottomPanel, ToggleCommandPalette, ToggleSyslog,
+    ToggleBottomPanel, ToggleCommandPalette, ToggleSidebar, ToggleSyslog,
 };
 use crate::app::app_state::AppState;
 use crate::app::tokio_bridge::GlobalTokio;
@@ -37,7 +39,7 @@ use crate::runtime::coalescer::{DEFAULT_BATCH_INTERVAL, UiEvent, run_log_batcher
 use crate::signing::engine::PatchOptions;
 use crate::types::{
     BuildConfiguration, BuildPhase, BuildProfile, DeviceId, HostPath, LogEntry, LogLevel,
-    ProjectKind, ToastKind, ToastMessage,
+    LogStreamKind, ProjectKind, ToastKind, ToastMessage,
 };
 use crate::ui::bottom_panel::{BottomPanelEvent, BottomPanelView, BottomTab};
 use crate::ui::command_palette::{CommandPaletteEvent, CommandPaletteView};
@@ -72,7 +74,7 @@ pub struct WorkspaceView {
     new_project_modal: Option<Entity<NewProjectModal>>,
     command_palette: Option<Entity<CommandPaletteView>>,
     signing_modal: Option<Entity<SigningModalView>>,
-    settings_modal: Option<Entity<SettingsModalView>>,
+    settings_window: Option<WindowHandle<SettingsModalView>>,
     vm_panel: Option<Entity<VmPanelView>>,
     vnc_view: Option<Entity<VncView>>,
     xcode_xip_path: Option<HostPath>,
@@ -102,6 +104,8 @@ pub struct WorkspaceView {
     lsp_availability: Vec<crate::lsp::registry::LspAvailability>,
     lsp_server_statuses: HashMap<&'static str, LspStatus>,
     bottom_panel_visible: bool,
+    sidebar_visible: bool,
+    welcome_syslog_open: bool,
     active_profile: BuildProfile,
     bazel_remote_in_vm: bool,
     env_caps: EnvCapabilities,
@@ -125,6 +129,7 @@ impl WorkspaceView {
         subscriptions.push(cx.subscribe(&toolbar, |this, _, event: &ToolbarEvent, cx| {
             match event {
                 ToolbarEvent::BackToWelcome => this.close_project(cx),
+                ToolbarEvent::ToggleSidebar => this.toggle_sidebar(cx),
                 ToolbarEvent::NewProject => {
                     this.open_new_project_modal(ProjectTemplate::XtoolSwiftUI, true, cx);
                 }
@@ -170,6 +175,7 @@ impl WorkspaceView {
                     });
                     this.sync_selected_device(cx);
                     this.start_syslog(udid.clone(), cx);
+                    this.welcome_syslog_open = true;
                     this.bottom_panel_visible = true;
                     this.bottom_panel.update(cx, |bp, cx| {
                         bp.active_tab = BottomTab::Syslog;
@@ -178,6 +184,7 @@ impl WorkspaceView {
                     cx.notify();
                 }
                 WelcomeEvent::RefreshDevices => this.refresh_devices(cx),
+                WelcomeEvent::OpenSettings => this.open_settings_modal(cx),
             },
         ));
 
@@ -282,7 +289,7 @@ impl WorkspaceView {
             new_project_modal: None,
             command_palette: None,
             signing_modal: None,
-            settings_modal: None,
+            settings_window: None,
             vm_panel: None,
             vnc_view: None,
             xcode_xip_path: None,
@@ -312,6 +319,8 @@ impl WorkspaceView {
             lsp_availability: Vec::new(),
             lsp_server_statuses: HashMap::new(),
             bottom_panel_visible: true,
+            sidebar_visible: true,
+            welcome_syslog_open: false,
             active_profile: initial_profile,
             bazel_remote_in_vm: false,
             env_caps: EnvCapabilities::default(),
@@ -1114,9 +1123,9 @@ impl WorkspaceView {
                 }
                 UiEvent::LspServerStatusChanged { server_id, status } => {
                     self.lsp_server_statuses.insert(server_id, status);
-                    if let Some(ref sm) = self.settings_modal {
+                    if let Some(ref sw) = self.settings_window {
                         let statuses = self.lsp_server_statuses.clone();
-                        sm.update(cx, |m, cx| {
+                        let _ = sw.update(cx, |m, _, cx| {
                             m.lsp_statuses = statuses;
                             cx.notify();
                         });
@@ -1125,8 +1134,8 @@ impl WorkspaceView {
                 }
                 UiEvent::LspServersProbed(list) => {
                     self.lsp_availability = list.clone();
-                    if let Some(ref sm) = self.settings_modal {
-                        sm.update(cx, |m, cx| {
+                    if let Some(ref sw) = self.settings_window {
+                        let _ = sw.update(cx, |m, _, cx| {
                             m.lsp_availability = list;
                             cx.notify();
                         });
@@ -1287,6 +1296,26 @@ impl WorkspaceView {
 
         let (_, token) = cancels.replace_slot(TaskSlot::Syslog(udid.clone()));
         let (log_tx, log_rx) = flume::bounded::<LogEntry>(2048);
+        self.welcome_syslog_open = true;
+        self.bottom_panel_visible = true;
+        self.bottom_panel.update(cx, |bp, cx| {
+            bp.active_tab = BottomTab::Syslog;
+            bp.syslog_console.update(cx, |c, cx| {
+                c.push_batch(
+                    vec![LogEntry {
+                        seq: 0,
+                        timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                        stream: LogStreamKind::Syslog,
+                        level: LogLevel::Info,
+                        process: Some("kyo-ide".to_owned()),
+                        message: format!("Starting syslog stream for {}...", udid.as_str()),
+                    }],
+                    0,
+                    cx,
+                );
+            });
+            cx.notify();
+        });
 
         let batch_cancel = token.clone();
         let batch_ui_tx = ui_tx.clone();
@@ -1308,6 +1337,19 @@ impl WorkspaceView {
                 .await
                 && !err.is_cancelled()
             {
+                let _ = ui_tx
+                    .send_async(UiEvent::SyslogBatch {
+                        entries: vec![LogEntry {
+                            seq: 0,
+                            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                            stream: LogStreamKind::Syslog,
+                            level: LogLevel::Error,
+                            process: Some("syslog".to_owned()),
+                            message: format!("Syslog failed: {err}"),
+                        }],
+                        dropped: 0,
+                    })
+                    .await;
                 let _ = ui_tx
                     .send_async(UiEvent::Toast(ToastMessage {
                         id: 0,
@@ -1387,64 +1429,170 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
-        let modal = cx.new(|_| {
-            SettingsModalView::new(
-                self.lsp_availability.clone(),
-                self.lsp_server_statuses.clone(),
-            )
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        let visible = self.sidebar_visible;
+        self.toolbar.update(cx, |tb, cx| {
+            tb.sidebar_visible = visible;
+            cx.notify();
         });
-        let sub = cx.subscribe(&modal, |this, _, ev: &SettingsModalEvent, cx| match ev {
-            SettingsModalEvent::Close => {
-                this.settings_modal = None;
-                cx.notify();
-            }
-            SettingsModalEvent::ThemeChanged => {
-                cx.notify();
-            }
-            SettingsModalEvent::LspConfigChanged => {
-                let (enabled, overrides) = {
-                    let cfg = &cx.global::<AppState>().config;
-                    (cfg.lsp_enabled, cfg.lsp_overrides.clone())
-                };
-                if let Some(ref lsp) = this.lsp {
-                    lsp.send(LspCmd::ReloadConfig { enabled, overrides });
-                }
-                this.sync_active_lsp_indicator(cx);
-                cx.notify();
-            }
-            SettingsModalEvent::VmAutoSetup => this.auto_setup_vm(cx),
-            SettingsModalEvent::VmPickFirmware => this.pick_vm_file(false, cx),
-            SettingsModalEvent::VmPickDiskImage => this.pick_vm_file(true, cx),
-            SettingsModalEvent::VmBootInstaller => {
-                this.settings_modal = None;
-                this.boot_anathema_qemu(true, cx);
-            }
-            SettingsModalEvent::VmOpenWslWizard => {
-                this.settings_modal = None;
-                this.open_wsl_wizard(cx);
-            }
-            SettingsModalEvent::CopyMcpConfig => {
-                let exe = std::env::current_exe()
-                    .unwrap_or_else(|_| std::path::PathBuf::from("kyo-ide"));
-                let snippet = crate::mcp::build_mcp_config_json(&exe);
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(snippet));
-                this.toast_host.update(cx, |h, cx| {
-                    h.push(
-                        ToastMessage {
-                            id: 0,
-                            kind: ToastKind::Success,
-                            title: "MCP config copied".to_owned(),
-                            detail: Some(format!("{} --mcp", exe.to_string_lossy())),
-                        },
-                        cx,
-                    );
-                });
-            }
-        });
-        self._subscriptions.push(sub);
-        self.settings_modal = Some(modal);
         cx.notify();
+    }
+
+    fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(existing) = self.settings_window {
+            if existing.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                return;
+            }
+            self.settings_window = None;
+        }
+
+        let (events_tx, events_rx) = flume::unbounded::<SettingsModalEvent>();
+        let lsp_avail = self.lsp_availability.clone();
+        let lsp_statuses = self.lsp_server_statuses.clone();
+
+        let bounds = Bounds::centered(None, size(px(900.0), px(620.0)), cx);
+        let options = WindowOptions {
+            window_background: WindowBackgroundAppearance::Opaque,
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Settings".into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            app_id: Some("dev.kyoide.app.settings".into()),
+            window_decorations: Some(WindowDecorations::Client),
+            icon: crate::assets::load_window_icon(),
+            ..Default::default()
+        };
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| SettingsModalView::new(lsp_avail, lsp_statuses, events_tx, cx));
+            let handle = view.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            view
+        });
+
+        cx.spawn(async move |this, cx| {
+            let handle = match open_task.await {
+                Ok(h) => h,
+                Err(err) => {
+                    tracing::error!(%err, "failed to open Settings window");
+                    return;
+                }
+            };
+            let _ = this.update(cx, |ws, _| {
+                ws.settings_window = Some(handle);
+            });
+            while let Ok(ev) = events_rx.recv_async().await {
+                let mut closed = false;
+                let res = this.update(cx, |ws, cx| match ev {
+                    SettingsModalEvent::Close => {
+                        ws.settings_window = None;
+                        closed = true;
+                        cx.notify();
+                    }
+                    SettingsModalEvent::ThemeChanged => {
+                        cx.refresh_windows();
+                        cx.notify();
+                    }
+                    SettingsModalEvent::LspConfigChanged => {
+                        let (enabled, overrides) = {
+                            let cfg = &cx.global::<AppState>().config;
+                            (cfg.lsp_enabled, cfg.lsp_overrides.clone())
+                        };
+                        if let Some(ref lsp) = ws.lsp {
+                            lsp.send(LspCmd::ReloadConfig { enabled, overrides });
+                        }
+                        ws.sync_active_lsp_indicator(cx);
+                        cx.refresh_windows();
+                        cx.notify();
+                    }
+                    SettingsModalEvent::OpenConfigFile => {
+                        let cfg_path = {
+                            let state = cx.global::<AppState>();
+                            state.persist_config();
+                            state.config_store.as_ref().map(|s| s.config_file().clone())
+                        };
+                        if let Some(path) = cfg_path {
+                            if ws.open_project.is_some() {
+                                ws.open_document(path, cx);
+                            } else {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    path.to_lossy_string(),
+                                ));
+                                ws.toast_host.update(cx, |h, cx| {
+                                    h.push(
+                                        ToastMessage {
+                                            id: 0,
+                                            kind: ToastKind::Info,
+                                            title: "Config path copied".to_owned(),
+                                            detail: Some(path.to_lossy_string()),
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
+                    }
+                    SettingsModalEvent::CopyInstallCmd(cmd) => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(cmd.clone()));
+                        ws.toast_host.update(cx, |h, cx| {
+                            h.push(
+                                ToastMessage {
+                                    id: 0,
+                                    kind: ToastKind::Success,
+                                    title: "Install command copied".to_owned(),
+                                    detail: Some(cmd),
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    SettingsModalEvent::VmAutoSetup => ws.auto_setup_vm(cx),
+                    SettingsModalEvent::VmPickFirmware => ws.pick_vm_file(false, cx),
+                    SettingsModalEvent::VmPickDiskImage => ws.pick_vm_file(true, cx),
+                    SettingsModalEvent::VmBootInstaller => {
+                        if let Some(sw) = ws.settings_window.take() {
+                            let _ = sw.update(cx, |_, win, _| win.remove_window());
+                        }
+                        closed = true;
+                        ws.boot_anathema_qemu(true, cx);
+                    }
+                    SettingsModalEvent::VmOpenWslWizard => {
+                        if let Some(sw) = ws.settings_window.take() {
+                            let _ = sw.update(cx, |_, win, _| win.remove_window());
+                        }
+                        closed = true;
+                        ws.open_wsl_wizard(cx);
+                    }
+                    SettingsModalEvent::CopyMcpConfig => {
+                        let exe = std::env::current_exe()
+                            .unwrap_or_else(|_| std::path::PathBuf::from("kyo-ide"));
+                        let snippet = crate::mcp::build_mcp_config_json(&exe);
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(snippet));
+                        ws.toast_host.update(cx, |h, cx| {
+                            h.push(
+                                ToastMessage {
+                                    id: 0,
+                                    kind: ToastKind::Success,
+                                    title: "MCP config copied".to_owned(),
+                                    detail: Some(format!("{} --mcp", exe.to_string_lossy())),
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                });
+                if closed || res.is_err() {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |ws, _| {
+                ws.settings_window = None;
+            });
+        })
+        .detach();
     }
 
     fn open_vm_panel(&mut self, cx: &mut Context<Self>) {
@@ -1610,8 +1758,8 @@ impl WorkspaceView {
                 Ok(Ok(report)) => {
                     let msg = "Anathema installer downloaded, SHA-256 verified, OVMF + SSH key + sparse disk ready. Open Settings -> Anathema VM maintenance -> Boot installer.".to_owned();
                     cx.global_mut::<AppState>().set_vm_config(report.config);
-                    if let Some(ref sm) = ws.settings_modal {
-                        sm.update(cx, |_, cx| cx.notify());
+                    if let Some(ref sw) = ws.settings_window {
+                        let _ = sw.update(cx, |_, _, cx| cx.notify());
                     }
                     ws.set_vm_busy_notice(false, msg.clone(), cx);
                     ws.toast_host.update(cx, |h, cx| {
@@ -2487,6 +2635,9 @@ impl WorkspaceView {
 
     fn should_allow_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.force_quit || !self.vm_alive {
+            if let Some(sw) = self.settings_window.take() {
+                let _ = sw.update(cx, |_, win, _| win.remove_window());
+            }
             cx.global::<AppState>().cancellations.cancel_all();
             return true;
         }
@@ -2625,8 +2776,8 @@ impl WorkspaceView {
                             ToastKind::Info
                         };
                         cx.global_mut::<AppState>().set_vm_config(report.config);
-                        if let Some(ref sm) = ws.settings_modal {
-                            sm.update(cx, |_, cx| cx.notify());
+                        if let Some(ref sw) = ws.settings_window {
+                            let _ = sw.update(cx, |_, _, cx| cx.notify());
                         }
                         ws.set_vm_busy_notice(false, summary.clone(), cx);
                         ws.toast_host.update(cx, |h, cx| {
@@ -2768,8 +2919,8 @@ impl WorkspaceView {
                         cfg.uefi_firmware_path = val;
                     }
                     cx.global_mut::<AppState>().set_vm_config(cfg);
-                    if let Some(ref sm) = ws.settings_modal {
-                        sm.update(cx, |_, cx| cx.notify());
+                    if let Some(ref sw) = ws.settings_window {
+                        let _ = sw.update(cx, |_, _, cx| cx.notify());
                     }
                     ws.set_vm_notice(format!("Saved {}", chosen.to_string_lossy()), cx);
                     ws.toast_host.update(cx, |h, cx| {
@@ -3531,7 +3682,12 @@ impl WorkspaceView {
                         .unwrap_or(LspStatus::Stopped);
                     (Some(spec.display_name.to_owned()), st)
                 } else {
-                    (None, LspStatus::Unavailable)
+                    let st = self
+                        .lsp_server_statuses
+                        .get(crate::lsp::builtin::BUILTIN_SERVER_ID)
+                        .copied()
+                        .unwrap_or(LspStatus::Ready);
+                    (Some("kyo-builtin-lsp".to_owned()), st)
                 }
             }
             Some(_) => (None, LspStatus::Stopped),
@@ -3636,96 +3792,98 @@ impl Render for WorkspaceView {
                 .flex()
                 .min_h_0()
                 .overflow_hidden()
-                .child(
-                    div()
-                        .w(px(theme.sidebar_width))
-                        .h_full()
-                        .flex_shrink_0()
-                        .bg(theme.bg_sidebar)
-                        .border_r_1()
-                        .border_color(theme.border_hairline)
-                        .p(px(theme.padding))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .px(px(8.0))
-                                        .flex()
-                                        .items_center()
-                                        .child(SectionLabel::new("Project")),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(8.0))
-                                        .font(fonts.ui(FontWeight::MEDIUM))
-                                        .text_size(px(13.0))
-                                        .text_color(theme.text_primary)
-                                        .child(proj_name.clone()),
-                                )
-                                .child(self.sidebar_tree.clone()),
-                        )
-                        .child(
-                            div()
-                                .pt(px(10.0))
-                                .px(px(8.0))
-                                .border_t_1()
-                                .border_color(theme.border_hairline)
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(div().pb(px(4.0)).child(SectionLabel::new("Environment")))
-                                .child(Self::capability_row(
-                                    &theme,
-                                    &fonts,
-                                    "zsign",
-                                    if caps.has_zsign { "ready" } else { "missing" },
-                                    caps.has_zsign,
-                                ))
-                                .child(Self::capability_row(
-                                    &theme,
-                                    &fonts,
-                                    "KVM",
-                                    if caps.kvm_writable { "rw" } else { "none" },
-                                    caps.has_kvm && caps.kvm_writable,
-                                ))
-                                .child(Self::capability_row(
-                                    &theme,
-                                    &fonts,
-                                    "QEMU",
-                                    if caps.has_qemu { "ready" } else { "missing" },
-                                    caps.has_qemu,
-                                ))
-                                .child(Self::capability_row(
-                                    &theme,
-                                    &fonts,
-                                    "xtool",
-                                    if caps.has_xtool { "ready" } else { "absent" },
-                                    caps.has_xtool,
-                                ))
-                                .child(Self::capability_row(
-                                    &theme,
-                                    &fonts,
-                                    "Theos",
-                                    if caps.has_theos { "ready" } else { "absent" },
-                                    caps.has_theos,
-                                ))
-                                .child(Self::capability_row(
-                                    &theme,
-                                    &fonts,
-                                    "Bazel",
-                                    if caps.has_bazel { "ready" } else { "absent" },
-                                    caps.has_bazel,
-                                )),
-                        ),
-                )
+                .when(self.sidebar_visible, |el| {
+                    el.child(
+                        div()
+                            .w(px(theme.sidebar_width))
+                            .h_full()
+                            .flex_shrink_0()
+                            .bg(theme.bg_sidebar)
+                            .border_r_1()
+                            .border_color(theme.border_hairline)
+                            .p(px(theme.padding))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .flex()
+                                            .items_center()
+                                            .child(SectionLabel::new("Project")),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .font(fonts.ui(FontWeight::MEDIUM))
+                                            .text_size(px(13.0))
+                                            .text_color(theme.text_primary)
+                                            .child(proj_name.clone()),
+                                    )
+                                    .child(self.sidebar_tree.clone()),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(10.0))
+                                    .px(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme.border_hairline)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(div().pb(px(4.0)).child(SectionLabel::new("Environment")))
+                                    .child(Self::capability_row(
+                                        &theme,
+                                        &fonts,
+                                        "zsign",
+                                        if caps.has_zsign { "ready" } else { "missing" },
+                                        caps.has_zsign,
+                                    ))
+                                    .child(Self::capability_row(
+                                        &theme,
+                                        &fonts,
+                                        "KVM",
+                                        if caps.kvm_writable { "rw" } else { "none" },
+                                        caps.has_kvm && caps.kvm_writable,
+                                    ))
+                                    .child(Self::capability_row(
+                                        &theme,
+                                        &fonts,
+                                        "QEMU",
+                                        if caps.has_qemu { "ready" } else { "missing" },
+                                        caps.has_qemu,
+                                    ))
+                                    .child(Self::capability_row(
+                                        &theme,
+                                        &fonts,
+                                        "xtool",
+                                        if caps.has_xtool { "ready" } else { "absent" },
+                                        caps.has_xtool,
+                                    ))
+                                    .child(Self::capability_row(
+                                        &theme,
+                                        &fonts,
+                                        "Theos",
+                                        if caps.has_theos { "ready" } else { "absent" },
+                                        caps.has_theos,
+                                    ))
+                                    .child(Self::capability_row(
+                                        &theme,
+                                        &fonts,
+                                        "Bazel",
+                                        if caps.has_bazel { "ready" } else { "absent" },
+                                        caps.has_bazel,
+                                    )),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -3772,7 +3930,17 @@ impl Render for WorkspaceView {
                 )
                 .into_any_element()
         } else {
-            self.welcome_view.clone().into_any_element()
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .overflow_hidden()
+                .child(self.welcome_view.clone())
+                .when(self.welcome_syslog_open && self.bottom_panel_visible, |el| {
+                    el.child(self.bottom_panel.clone())
+                })
+                .into_any_element()
         };
 
         div()
@@ -3789,7 +3957,13 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &ToggleBottomPanel, _, cx| {
                 this.bottom_panel_visible = !this.bottom_panel_visible;
+                if this.open_project.is_none() && this.bottom_panel_visible {
+                    this.welcome_syslog_open = true;
+                }
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.toggle_sidebar(cx);
             }))
             .on_action(cx.listener(|this, _: &CycleBuildProfile, _, cx| {
                 this.cycle_profile(cx);
@@ -3860,7 +4034,6 @@ impl Render for WorkspaceView {
                 }
                 if this.command_palette.take().is_some()
                     || this.signing_modal.take().is_some()
-                    || this.settings_modal.take().is_some()
                     || this.vm_panel.take().is_some()
                     || this.wsl_wizard.take().is_some()
                     || this.new_project_modal.take().is_some()
@@ -3878,9 +4051,18 @@ impl Render for WorkspaceView {
             .child(self.toolbar.clone())
             .child(body)
             .child(self.status_bar.clone())
-            .when_some(self.new_project_modal.clone(), |el, modal| el.child(modal))
+            .when_some(self.new_project_modal.clone(), |el, modal| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(modal),
+                )
+            })
             .when_some(self.signing_modal.clone(), |el, modal| el.child(modal))
-            .when_some(self.settings_modal.clone(), |el, modal| el.child(modal))
             .when_some(self.vm_panel.clone(), |el, panel| el.child(panel))
             .when_some(self.vnc_view.clone(), |el, view| el.child(view))
             .when_some(self.wsl_wizard.clone(), |el, modal| el.child(modal))
