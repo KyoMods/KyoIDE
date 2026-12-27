@@ -1,0 +1,149 @@
+use std::sync::Arc;
+
+use gpui::{App, Global};
+
+use crate::app::fonts::FontChoice;
+use crate::app::theme::{Fonts, Theme};
+use crate::config::models::AppConfig;
+use crate::config::secrets::{KeyringSecretStore, SecretStore};
+use crate::config::store::ConfigStore;
+use crate::device::idevice_manager::IdeviceManager;
+use crate::device::manager::DeviceManager;
+use crate::platform::default_build_environment;
+use crate::platform::environment::BuildEnvironment;
+use crate::platform::wsl_bootstrap::{DefaultWslBootstrapService, WslBootstrapService};
+use crate::runtime::cancellation::CancellationRegistry;
+use crate::runtime::coalescer::UiEvent;
+use crate::signing::engine::SigningEngine;
+use crate::signing::zsign_engine::ZsignEngine;
+use crate::types::HostPath;
+use crate::vm::controller::VmController;
+use crate::vm::qemu_controller::{QemuAnathemaController, UnconfiguredVmController};
+
+/// Global service container owned by `gpui::App`.
+/// Holds only stateless `Arc<dyn Trait>` I/O services, config, theme, fonts, and the
+/// background->UI event channel. UI state lives exclusively inside `Entity<T>`.
+pub struct AppState {
+    pub theme: Theme,
+    pub fonts: Fonts,
+    pub config_store: Option<ConfigStore>,
+    pub config: AppConfig,
+    pub secret_store: Arc<dyn SecretStore>,
+    pub build_env: Arc<dyn BuildEnvironment>,
+    pub wsl_bootstrap: Arc<dyn WslBootstrapService>,
+    pub vm_controller: Arc<dyn VmController>,
+    pub signing_engine: Arc<dyn SigningEngine>,
+    pub device_manager: Arc<dyn DeviceManager>,
+    pub cancellations: Arc<CancellationRegistry>,
+    pub ui_tx: flume::Sender<UiEvent>,
+    pub ui_rx: Option<flume::Receiver<UiEvent>>,
+}
+
+impl Global for AppState {}
+
+impl AppState {
+    pub fn initialize(cx: &App) -> Self {
+        let config_store = ConfigStore::from_system_dirs().ok();
+        let config = config_store
+            .as_ref()
+            .and_then(|store| match store.load() {
+                Ok(cfg) => Some(cfg),
+                Err(err) => {
+                    tracing::warn!(%err, "failed to load config.toml, falling back to defaults");
+                    None
+                }
+            })
+            .unwrap_or_default();
+
+        let fonts = Fonts::detect(cx, &config.theme, &config.editor_font_family);
+        let build_env = default_build_environment(&config.wsl_distro_name);
+        let wsl_bootstrap: Arc<dyn WslBootstrapService> = Arc::new(DefaultWslBootstrapService::new());
+        let known_hosts = config_store
+            .as_ref()
+            .map(|s| s.config_dir().join("known_hosts").0)
+            .unwrap_or_else(|| std::path::PathBuf::from("known_hosts"));
+        let vm_controller: Arc<dyn VmController> = if let Some(ref vm_cfg) = config.vm {
+            Arc::new(QemuAnathemaController::new(
+                vm_cfg.clone(),
+                Arc::clone(&build_env),
+                known_hosts,
+            ))
+        } else {
+            Arc::new(UnconfiguredVmController::new(Arc::clone(&build_env)))
+        };
+        let signing_engine: Arc<dyn SigningEngine> =
+            Arc::new(ZsignEngine::new(config.zsign_path.clone()));
+        let device_manager: Arc<dyn DeviceManager> = Arc::new(IdeviceManager::new());
+        let secret_store: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
+        let cancellations = Arc::new(CancellationRegistry::new());
+        let (ui_tx, ui_rx) = flume::bounded(2048);
+
+        Self {
+            theme: Theme::default(),
+            fonts,
+            config_store,
+            config,
+            secret_store,
+            build_env,
+            wsl_bootstrap,
+            vm_controller,
+            signing_engine,
+            device_manager,
+            cancellations,
+            ui_tx,
+            ui_rx: Some(ui_rx),
+        }
+    }
+
+    pub fn take_ui_rx(&mut self) -> Option<flume::Receiver<UiEvent>> {
+        self.ui_rx.take()
+    }
+
+    pub fn set_ui_font(&mut self, choice: FontChoice) {
+        self.fonts.set_ui_choice(choice);
+        self.config.theme = choice.family().to_owned();
+        self.persist_config();
+    }
+
+    pub fn record_recent_project(&mut self, path: HostPath) {
+        self.config.recent_projects.retain(|p| p != &path);
+        self.config.recent_projects.insert(0, path);
+        self.config.recent_projects.truncate(20);
+        self.persist_config();
+    }
+
+    pub fn remove_recent_project(&mut self, path: &HostPath) {
+        self.config.recent_projects.retain(|p| p != path);
+        self.persist_config();
+    }
+
+    pub fn set_vm_config(&mut self, vm_cfg: crate::vm::controller::AnathemaVmConfig) {
+        let known_hosts = self
+            .config_store
+            .as_ref()
+            .map(|s| s.config_dir().join("known_hosts").0)
+            .unwrap_or_else(|| std::path::PathBuf::from("known_hosts"));
+        self.vm_controller = Arc::new(QemuAnathemaController::new(
+            vm_cfg.clone(),
+            Arc::clone(&self.build_env),
+            known_hosts,
+        ));
+        self.config.vm = Some(vm_cfg);
+        self.persist_config();
+    }
+
+    pub fn config_dir(&self) -> HostPath {
+        self.config_store
+            .as_ref()
+            .map(|s| s.config_dir().clone())
+            .unwrap_or_else(|| HostPath(std::path::PathBuf::from(".")))
+    }
+
+    pub fn persist_config(&self) {
+        if let Some(store) = &self.config_store
+            && let Err(err) = store.save(&self.config)
+        {
+            tracing::warn!(%err, "failed to save config.toml");
+        }
+    }
+}

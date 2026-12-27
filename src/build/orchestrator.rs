@@ -1,0 +1,254 @@
+use std::sync::Arc;
+use std::time::Instant;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::build::anathema_vm_backend::AnathemaVmBackend;
+use crate::build::backend::{
+    BuildArtifact, BuildBackend, BuildContext, BuildRequest, ParsedCompilerDiagnostic,
+    TheosDeployMode,
+};
+use crate::build::bazel_backend::BazelBackend;
+use crate::build::theos_backend::TheosBackend;
+use crate::build::xtool_backend::XtoolBackend;
+use crate::config::models::{ProvisioningProfileInfo, SigningIdentity};
+use crate::config::secrets::SecretStore;
+use crate::device::deb_deployer::{SshDebConfig, deploy_deb_over_ssh};
+use crate::device::manager::{DeviceManager, InstallProgress};
+use crate::error::{KyoError, KyoResult};
+use crate::platform::environment::BuildEnvironment;
+use crate::signing::engine::{DylibInjection, PatchOptions, SigningEngine};
+use crate::types::{BuildPhase, BuildProfile, DeviceId, HostPath, LogEntry};
+use crate::vm::controller::VmController;
+
+pub struct RunPipelineRequest {
+    pub build: BuildRequest,
+    pub device_id: Option<DeviceId>,
+    pub device_name: Option<String>,
+    pub identity: Option<SigningIdentity>,
+    pub profile: Option<ProvisioningProfileInfo>,
+    pub patch_options: PatchOptions,
+    pub jailbreak_ssh: Option<SshDebConfig>,
+}
+
+pub struct BuildOrchestrator {
+    env: Arc<dyn BuildEnvironment>,
+    vm: Arc<dyn VmController>,
+    signer: Arc<dyn SigningEngine>,
+    secrets: Arc<dyn SecretStore>,
+    devices: Arc<dyn DeviceManager>,
+    xtool: XtoolBackend,
+    theos: TheosBackend,
+    anathema: AnathemaVmBackend,
+    bazel: BazelBackend,
+}
+
+impl BuildOrchestrator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        env: Arc<dyn BuildEnvironment>,
+        vm: Arc<dyn VmController>,
+        signer: Arc<dyn SigningEngine>,
+        secrets: Arc<dyn SecretStore>,
+        devices: Arc<dyn DeviceManager>,
+        xtool_binary: Option<String>,
+        theos_path: Option<String>,
+        bazel_binary: Option<String>,
+    ) -> Self {
+        Self {
+            env,
+            vm,
+            signer,
+            secrets,
+            devices,
+            xtool: XtoolBackend::new(xtool_binary),
+            theos: TheosBackend::new(theos_path),
+            anathema: AnathemaVmBackend::new(),
+            bazel: BazelBackend::new(bazel_binary),
+        }
+    }
+
+    fn backend_for(&self, profile: BuildProfile) -> KyoResult<&dyn BuildBackend> {
+        match profile {
+            BuildProfile::Xtool => Ok(&self.xtool),
+            BuildProfile::Theos => Ok(&self.theos),
+            BuildProfile::AnathemaVm => Ok(&self.anathema),
+            BuildProfile::Bazel => Ok(&self.bazel),
+        }
+    }
+
+    /// Runs the full pipeline: Check -> Build -> Sign / Inject -> Deploy -> Launch.
+    pub async fn run(
+        &self,
+        req: RunPipelineRequest,
+        log_tx: flume::Sender<LogEntry>,
+        diag_tx: flume::Sender<ParsedCompilerDiagnostic>,
+        phase_tx: flume::Sender<BuildPhase>,
+        cancel: CancellationToken,
+    ) -> KyoResult<()> {
+        let started = Instant::now();
+        let backend = self.backend_for(req.build.profile)?;
+        let ctx = BuildContext {
+            env: self.env.as_ref(),
+            vm: self.vm.as_ref(),
+            log_tx,
+            diag_tx,
+            phase_tx: phase_tx.clone(),
+            cancel: cancel.clone(),
+        };
+
+        let _ = phase_tx.send_async(BuildPhase::CheckingEnvironment).await;
+        backend.check_ready(&ctx, &req.build).await?;
+
+        let _ = phase_tx
+            .send_async(BuildPhase::Compiling {
+                profile: req.build.profile,
+            })
+            .await;
+        let artifact = backend.build(&ctx, &req.build).await?;
+
+        match artifact {
+            BuildArtifact::Deb { path, .. } => {
+                let device_id = req.device_id.ok_or_else(|| KyoError::Device {
+                    code: "DEV_NONE_SELECTED",
+                    udid: None,
+                    message: "Select a jailbroken device to deploy the .deb package.".to_owned(),
+                })?;
+                let dev_label = req.device_name.unwrap_or_else(|| device_id.as_str().to_owned());
+                let _ = phase_tx
+                    .send_async(BuildPhase::Deploying {
+                        device_name: dev_label,
+                    })
+                    .await;
+                let ssh_cfg = req.jailbreak_ssh.unwrap_or_default();
+                let respring = match req.build.theos_mode {
+                    Some(TheosDeployMode::JailbrokenDeb {
+                        respring_command, ..
+                    }) => respring_command,
+                    _ => Some("sbreload".to_owned()),
+                };
+                let fwd = self.devices.forward_port(&device_id, 22, None).await?;
+                deploy_deb_over_ssh(
+                    "127.0.0.1",
+                    fwd.local_port,
+                    &ssh_cfg,
+                    &path,
+                    respring.as_deref(),
+                    cancel.clone(),
+                )
+                .await?;
+                fwd.cancel.cancel();
+            }
+            BuildArtifact::Ipa { path, .. } | BuildArtifact::AppBundle { path, .. } => {
+                self.sign_deploy_launch(&req, &path, req.patch_options.clone(), &phase_tx, cancel)
+                    .await?;
+            }
+            BuildArtifact::Dylib { path, inject_plan } => {
+                let TheosDeployMode::JailedSideloadInject {
+                    target_ipa,
+                    weak_load,
+                    dylib_name_override,
+                } = inject_plan
+                else {
+                    return Err(KyoError::Build {
+                        code: "THEOS_MODE_MISMATCH",
+                        message: "Dylib artifact requires JailedSideloadInject plan.".to_owned(),
+                        exit_code: None,
+                    });
+                };
+                let _ = phase_tx
+                    .send_async(BuildPhase::InjectingTweak {
+                        dylib: path.clone(),
+                    })
+                    .await;
+                let mut opts = req.patch_options.clone();
+                opts.inject_dylibs.push(DylibInjection {
+                    dylib_path: path,
+                    weak_load,
+                    target_name: dylib_name_override,
+                });
+                self.sign_deploy_launch(&req, &target_ipa, opts, &phase_tx, cancel)
+                    .await?;
+            }
+        }
+
+        let _ = phase_tx
+            .send_async(BuildPhase::Succeeded {
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn sign_deploy_launch(
+        &self,
+        req: &RunPipelineRequest,
+        input_path: &HostPath,
+        patch_opts: PatchOptions,
+        phase_tx: &flume::Sender<BuildPhase>,
+        cancel: CancellationToken,
+    ) -> KyoResult<()> {
+        let identity = req.identity.as_ref().ok_or_else(|| KyoError::Signing {
+            code: "SIGN_NO_IDENTITY",
+            message: "Configure a .p12 signing identity in Signing Manager.".to_owned(),
+        })?;
+        let profile = req.profile.as_ref().ok_or_else(|| KyoError::Signing {
+            code: "SIGN_NO_PROFILE",
+            message: "Configure a .mobileprovision profile in Signing Manager.".to_owned(),
+        })?;
+        let secret_key = format!("cert:{}", identity.id.0);
+        let password = self
+            .secrets
+            .get_secret(&secret_key)?
+            .unwrap_or_else(|| zeroize::Zeroizing::new(String::new()));
+
+        let _ = phase_tx
+            .send_async(BuildPhase::Signing { tool: "zsign" })
+            .await;
+        let signed_out = req.build.output_dir.join("signed.ipa");
+        let signed = self
+            .signer
+            .sign_and_patch(
+                input_path,
+                &signed_out,
+                identity,
+                &password,
+                profile,
+                &patch_opts,
+                cancel.clone(),
+            )
+            .await?;
+
+        let Some(device_id) = &req.device_id else {
+            return Ok(());
+        };
+        let dev_name = req
+            .device_name
+            .clone()
+            .unwrap_or_else(|| device_id.as_str().to_owned());
+        let _ = phase_tx
+            .send_async(BuildPhase::Deploying {
+                device_name: dev_name,
+            })
+            .await;
+        let _ = self.devices.ensure_tunnel(device_id, cancel.clone()).await;
+
+        let (prog_tx, _prog_rx) = flume::bounded::<InstallProgress>(64);
+        self.devices
+            .install_ipa(device_id, &signed.ipa_path, prog_tx, cancel.clone())
+            .await?;
+
+        if !signed.effective_bundle_id.is_empty() {
+            let _ = phase_tx
+                .send_async(BuildPhase::Launching {
+                    bundle_id: signed.effective_bundle_id.clone(),
+                })
+                .await;
+            let _ = self
+                .devices
+                .launch_app(device_id, &signed.effective_bundle_id, &[], cancel)
+                .await;
+        }
+        Ok(())
+    }
+}
