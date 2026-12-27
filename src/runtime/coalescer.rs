@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 use crate::build::backend::ParsedCompilerDiagnostic;
 use crate::device::manager::DeviceWatchEvent;
 use crate::lsp::client::{LspStatus, UiDiagnostic};
+use crate::lsp::registry::LspAvailability;
 use crate::platform::environment::EnvCapabilities;
 use crate::types::{BuildPhase, HostPath, LogEntry, ToastMessage};
 use crate::vm::controller::VmLifecycleState;
@@ -25,6 +26,11 @@ pub enum UiEvent {
     EnvCapabilitiesUpdated(EnvCapabilities),
     CompilerDiagnostic(ParsedCompilerDiagnostic),
     LspStatusChanged(LspStatus),
+    LspServerStatusChanged {
+        server_id: &'static str,
+        status: LspStatus,
+    },
+    LspServersProbed(Vec<LspAvailability>),
     LspDiagnosticsUpdated {
         path: HostPath,
         diagnostics: Vec<UiDiagnostic>,

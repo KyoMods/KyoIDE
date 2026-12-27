@@ -7,7 +7,7 @@ use tree_sitter::{InputEdit, Language, ParseOptions, Parser, Tree};
 use crate::editor::buffer::RopeBuffer;
 use crate::editor::logos::LogosScanner;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LanguageId {
     Swift,
     ObjectiveC,
@@ -16,10 +16,19 @@ pub enum LanguageId {
     Cpp,
     Logos,
     LogosCpp,
+    Rust,
+    Python,
+    JavaScript,
+    TypeScript,
+    Go,
+    Zig,
+    Lua,
     Starlark,
     Json,
     Toml,
+    Yaml,
     PlistXml,
+    Markdown,
     Makefile,
     Shell,
     PlainText,
@@ -34,8 +43,17 @@ impl LanguageId {
         if file_name == "makefile" || file_name == "gnumakefile" {
             return Self::Makefile;
         }
-        if file_name == "module.bazel" || file_name == "build" || file_name == "build.bazel" || file_name == "workspace" {
+        if matches!(
+            file_name.as_str(),
+            "module.bazel" | "build" | "build.bazel" | "workspace" | "workspace.bazel" | ".bazelrc"
+        ) {
             return Self::Starlark;
+        }
+        if file_name == "cargo.lock" || file_name == "podfile" || file_name == "gemfile" {
+            return match file_name.as_str() {
+                "cargo.lock" => Self::Toml,
+                _ => Self::PlainText,
+            };
         }
         match path
             .extension()
@@ -49,10 +67,19 @@ impl LanguageId {
             Some("cc") | Some("cpp") | Some("cxx") | Some("hpp") | Some("hh") => Self::Cpp,
             Some("x") | Some("xi") => Self::Logos,
             Some("xm") | Some("xmi") => Self::LogosCpp,
-            Some("bzl") => Self::Starlark,
-            Some("json") => Self::Json,
+            Some("rs") => Self::Rust,
+            Some("py") | Some("pyi") => Self::Python,
+            Some("js") | Some("mjs") | Some("cjs") | Some("jsx") => Self::JavaScript,
+            Some("ts") | Some("mts") | Some("cts") | Some("tsx") => Self::TypeScript,
+            Some("go") => Self::Go,
+            Some("zig") => Self::Zig,
+            Some("lua") => Self::Lua,
+            Some("bzl") | Some("star") => Self::Starlark,
+            Some("json") | Some("jsonc") => Self::Json,
             Some("toml") => Self::Toml,
-            Some("plist") | Some("entitlements") | Some("xml") => Self::PlistXml,
+            Some("yml") | Some("yaml") => Self::Yaml,
+            Some("plist") | Some("entitlements") | Some("xml") | Some("svg") => Self::PlistXml,
+            Some("md") | Some("markdown") => Self::Markdown,
             Some("sh") | Some("bash") | Some("zsh") => Self::Shell,
             _ => Self::PlainText,
         }
@@ -67,13 +94,94 @@ impl LanguageId {
             Self::Cpp => "C++",
             Self::Logos => "Logos",
             Self::LogosCpp => "Logos (C++)",
+            Self::Rust => "Rust",
+            Self::Python => "Python",
+            Self::JavaScript => "JavaScript",
+            Self::TypeScript => "TypeScript",
+            Self::Go => "Go",
+            Self::Zig => "Zig",
+            Self::Lua => "Lua",
             Self::Starlark => "Starlark",
             Self::Json => "JSON",
             Self::Toml => "TOML",
+            Self::Yaml => "YAML",
             Self::PlistXml => "Plist / XML",
+            Self::Markdown => "Markdown",
             Self::Makefile => "Makefile",
             Self::Shell => "Shell",
             Self::PlainText => "Plain text",
+        }
+    }
+
+    pub fn lsp_id(self) -> &'static str {
+        match self {
+            Self::Swift => "swift",
+            Self::ObjectiveC | Self::Logos => "objective-c",
+            Self::ObjectiveCpp | Self::LogosCpp => "objective-cpp",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Rust => "rust",
+            Self::Python => "python",
+            Self::JavaScript => "javascript",
+            Self::TypeScript => "typescript",
+            Self::Go => "go",
+            Self::Zig => "zig",
+            Self::Lua => "lua",
+            Self::Starlark => "starlark",
+            Self::Json => "json",
+            Self::Toml => "toml",
+            Self::Yaml => "yaml",
+            Self::PlistXml => "xml",
+            Self::Markdown => "markdown",
+            Self::Makefile => "makefile",
+            Self::Shell => "shellscript",
+            Self::PlainText => "plaintext",
+        }
+    }
+
+    pub fn line_comment(self) -> Option<&'static str> {
+        match self {
+            Self::Swift
+            | Self::ObjectiveC
+            | Self::ObjectiveCpp
+            | Self::C
+            | Self::Cpp
+            | Self::Logos
+            | Self::LogosCpp
+            | Self::Rust
+            | Self::JavaScript
+            | Self::TypeScript
+            | Self::Go
+            | Self::Zig
+            | Self::Json => Some("//"),
+            Self::Python | Self::Starlark | Self::Toml | Self::Yaml | Self::Makefile | Self::Shell => {
+                Some("#")
+            }
+            Self::Lua => Some("--"),
+            Self::PlistXml | Self::Markdown | Self::PlainText => None,
+        }
+    }
+
+    /// Subtle muted accent color used for file indicator dots in tabs (Zed style).
+    pub fn file_tint(self) -> u32 {
+        match self {
+            Self::Swift => 0xF08B5A,
+            Self::ObjectiveC | Self::ObjectiveCpp => 0x6AA6E8,
+            Self::Logos | Self::LogosCpp => 0xD88EB8,
+            Self::Rust => 0xD98B6A,
+            Self::C | Self::Cpp => 0x7699D4,
+            Self::Python => 0x6EB4BF,
+            Self::JavaScript => 0xDEC184,
+            Self::TypeScript => 0x73ADE9,
+            Self::Go => 0x6EC0B8,
+            Self::Zig => 0xE2A45A,
+            Self::Lua => 0x8BA0E8,
+            Self::Starlark => 0xA1C181,
+            Self::Json | Self::Toml | Self::Yaml => 0xC9A76E,
+            Self::PlistXml => 0xB495D6,
+            Self::Markdown => 0x8FA3BF,
+            Self::Makefile | Self::Shell => 0x95C487,
+            Self::PlainText => 0x6E7686,
         }
     }
 
@@ -91,7 +199,7 @@ impl LanguageId {
             Self::Json => tree_sitter_json::LANGUAGE.into(),
             Self::Toml => tree_sitter_toml_ng::LANGUAGE.into(),
             Self::Shell => tree_sitter_bash::LANGUAGE.into(),
-            Self::PlistXml | Self::Makefile | Self::PlainText => return None,
+            _ => return None,
         })
     }
 }
@@ -107,6 +215,7 @@ pub enum HighlightKind {
     Comment,
     Preprocessor,
     Attribute,
+    Operator,
     LogosDirective,
     LogosClassName,
 }
@@ -176,9 +285,7 @@ impl SyntaxEngine {
         let rope = buf.rope();
         let old_tree = self.tree.as_ref();
         let started = Instant::now();
-        let mut progress = |_: &tree_sitter::ParseState| {
-            started.elapsed() > Duration::from_millis(8)
-        };
+        let mut progress = |_: &tree_sitter::ParseState| started.elapsed() > Duration::from_millis(8);
         let opts = ParseOptions::new().progress_callback(&mut progress);
         let next = parser.parse_with_options(
             &mut |byte_idx, _| {
@@ -198,7 +305,9 @@ impl SyntaxEngine {
     }
 
     /// Computes highlight spans intersecting a single visible line (`line_text`, `line_start_byte`).
-    /// Fast, zero-copy for AST nodes + priority overlay for Logos directives.
+    /// Uses incremental tree-sitter AST nodes where grammars are bundled, a fast single-line
+    /// lexer fallback for additional languages (Rust/Python/TS/JS/Go/Zig/YAML/MD/XML/Make/Lua),
+    /// and overlays Logos directives with highest priority.
     pub fn highlight_line(
         &self,
         _line_idx: usize,
@@ -215,6 +324,8 @@ impl SyntaxEngine {
                 None,
                 &mut spans,
             );
+        } else if !matches!(self.language, LanguageId::PlainText) {
+            lex_fallback_line(self.language, line_text, line_start_byte, &mut spans);
         }
 
         if self.language.is_logos() {
@@ -320,6 +431,9 @@ fn classify_node_kind(kind: &str) -> Option<HighlightKind> {
         return Some(HighlightKind::Attribute);
     }
     match kind {
+        "->" | "=>" | "::" | "&&" | "||" | "==" | "!=" | "<=" | ">=" | "+=" | "-=" => {
+            Some(HighlightKind::Operator)
+        }
         "type_identifier" | "primitive_type" | "user_type" | "class_name" => {
             Some(HighlightKind::Type)
         }
@@ -330,8 +444,222 @@ fn classify_node_kind(kind: &str) -> Option<HighlightKind> {
         | "super" | "true" | "false" | "nil" | "def" | "load" | "const" | "fn" | "typedef"
         | "void" | "id" | "BOOL" | "YES" | "NO" | "NULL" | "nil_literal" | "some" | "any"
         | "boolean" | "none" | "True" | "False" | "None" | "and" | "or" | "not" | "pass"
-        | "lambda" => Some(HighlightKind::Keyword),
+        | "lambda" | "defer" | "where" | "as" | "is" => Some(HighlightKind::Keyword),
         _ => None,
+    }
+}
+
+/// Fast, zero-dependency line tokenizer providing crisp syntax colors for languages
+/// whose tree-sitter grammar crates are not bundled in the lean binary.
+fn lex_fallback_line(
+    lang: LanguageId,
+    line: &str,
+    line_start: usize,
+    out: &mut Vec<HighlightSpan>,
+) {
+    if lang == LanguageId::Markdown {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            out.push(HighlightSpan {
+                byte_range: line_start..(line_start + line.len()),
+                kind: HighlightKind::Keyword,
+            });
+            return;
+        }
+        if trimmed.starts_with("```") {
+            out.push(HighlightSpan {
+                byte_range: line_start..(line_start + line.len()),
+                kind: HighlightKind::Comment,
+            });
+            return;
+        }
+    }
+
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let hash_comment = matches!(
+        lang,
+        LanguageId::Python | LanguageId::Yaml | LanguageId::Makefile | LanguageId::Starlark
+    );
+    let dash_comment = lang == LanguageId::Lua;
+    let slash_comment = matches!(
+        lang,
+        LanguageId::Rust
+            | LanguageId::JavaScript
+            | LanguageId::TypeScript
+            | LanguageId::Go
+            | LanguageId::Zig
+    );
+
+    while i < len {
+        let b = bytes[i];
+        if hash_comment && b == b'#' {
+            out.push(HighlightSpan {
+                byte_range: (line_start + i)..(line_start + len),
+                kind: HighlightKind::Comment,
+            });
+            break;
+        }
+        if slash_comment && b == b'/' && i + 1 < len && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
+            out.push(HighlightSpan {
+                byte_range: (line_start + i)..(line_start + len),
+                kind: HighlightKind::Comment,
+            });
+            break;
+        }
+        if dash_comment && b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            out.push(HighlightSpan {
+                byte_range: (line_start + i)..(line_start + len),
+                kind: HighlightKind::Comment,
+            });
+            break;
+        }
+        if lang == LanguageId::PlistXml && b == b'<' {
+            let start = i;
+            let is_comment = line[i..].starts_with("<!--");
+            let mut end = i + 1;
+            while end < len && bytes[end] != b'>' {
+                end += 1;
+            }
+            if end < len {
+                end += 1;
+            }
+            out.push(HighlightSpan {
+                byte_range: (line_start + start)..(line_start + end),
+                kind: if is_comment {
+                    HighlightKind::Comment
+                } else {
+                    HighlightKind::Keyword
+                },
+            });
+            i = end;
+            continue;
+        }
+        if b == b'"' || b == b'\'' || (b == b'`' && matches!(lang, LanguageId::JavaScript | LanguageId::TypeScript | LanguageId::Go)) {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(HighlightSpan {
+                byte_range: (line_start + start)..(line_start + i),
+                kind: HighlightKind::String,
+            });
+            continue;
+        }
+        if (b == b'@' || (lang == LanguageId::Rust && b == b'#')) && i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'[') {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'[' | b']')) {
+                i += 1;
+            }
+            out.push(HighlightSpan {
+                byte_range: (line_start + start)..(line_start + i),
+                kind: HighlightKind::Attribute,
+            });
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_')) {
+                i += 1;
+            }
+            out.push(HighlightSpan {
+                byte_range: (line_start + start)..(line_start + i),
+                kind: HighlightKind::Number,
+            });
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            if lang == LanguageId::Yaml && bytes.get(i) == Some(&b':') {
+                out.push(HighlightSpan {
+                    byte_range: (line_start + start)..(line_start + i),
+                    kind: HighlightKind::Attribute,
+                });
+            } else if is_fallback_keyword(lang, word) {
+                out.push(HighlightSpan {
+                    byte_range: (line_start + start)..(line_start + i),
+                    kind: HighlightKind::Keyword,
+                });
+            } else if bytes.get(i) == Some(&b'(') {
+                out.push(HighlightSpan {
+                    byte_range: (line_start + start)..(line_start + i),
+                    kind: HighlightKind::Function,
+                });
+            } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && !matches!(lang, LanguageId::Yaml | LanguageId::Markdown)
+            {
+                out.push(HighlightSpan {
+                    byte_range: (line_start + start)..(line_start + i),
+                    kind: HighlightKind::Type,
+                });
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn is_fallback_keyword(lang: LanguageId, word: &str) -> bool {
+    match lang {
+        LanguageId::Rust => matches!(
+            word,
+            "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "impl" | "trait" | "for" | "in"
+                | "while" | "loop" | "match" | "if" | "else" | "return" | "use" | "mod" | "crate"
+                | "super" | "self" | "Self" | "where" | "async" | "await" | "move" | "ref"
+                | "type" | "const" | "static" | "unsafe" | "extern" | "true" | "false" | "as"
+                | "dyn" | "break" | "continue"
+        ),
+        LanguageId::Python => matches!(
+            word,
+            "def" | "class" | "import" | "from" | "as" | "return" | "if" | "elif" | "else"
+                | "for" | "while" | "in" | "not" | "and" | "or" | "try" | "except" | "finally"
+                | "with" | "pass" | "lambda" | "yield" | "async" | "await" | "True" | "False"
+                | "None" | "raise" | "break" | "continue"
+        ),
+        LanguageId::JavaScript | LanguageId::TypeScript => matches!(
+            word,
+            "function" | "const" | "let" | "var" | "return" | "if" | "else" | "for" | "while"
+                | "switch" | "case" | "default" | "import" | "export" | "from" | "class"
+                | "interface" | "type" | "extends" | "implements" | "async" | "await" | "try"
+                | "catch" | "finally" | "throw" | "new" | "this" | "true" | "false" | "null"
+                | "undefined" | "enum" | "as"
+        ),
+        LanguageId::Go => matches!(
+            word,
+            "package" | "import" | "func" | "type" | "struct" | "interface" | "var" | "const"
+                | "return" | "if" | "else" | "for" | "range" | "switch" | "case" | "default"
+                | "go" | "defer" | "select" | "chan" | "map" | "true" | "false" | "nil"
+        ),
+        LanguageId::Zig => matches!(
+            word,
+            "const" | "var" | "fn" | "pub" | "struct" | "enum" | "union" | "error" | "return"
+                | "if" | "else" | "while" | "for" | "switch" | "try" | "catch" | "defer"
+                | "errdefer" | "comptime" | "true" | "false" | "null" | "undefined"
+        ),
+        LanguageId::Lua => matches!(
+            word,
+            "local" | "function" | "end" | "if" | "then" | "elseif" | "else" | "for" | "in"
+                | "do" | "while" | "repeat" | "until" | "return" | "and" | "or" | "not" | "true"
+                | "false" | "nil"
+        ),
+        LanguageId::Yaml => matches!(word, "true" | "false" | "null" | "yes" | "no"),
+        _ => false,
     }
 }
 
@@ -345,10 +673,13 @@ mod tests {
         assert_eq!(LanguageId::from_path(Path::new("Tweak.x")), LanguageId::Logos);
         assert_eq!(LanguageId::from_path(Path::new("Tweak.xm")), LanguageId::LogosCpp);
         assert_eq!(LanguageId::from_path(Path::new("BUILD.bazel")), LanguageId::Starlark);
+        assert_eq!(LanguageId::from_path(Path::new("main.rs")), LanguageId::Rust);
+        assert_eq!(LanguageId::from_path(Path::new("index.ts")), LanguageId::TypeScript);
+        assert_eq!(LanguageId::from_path(Path::new("script.py")), LanguageId::Python);
     }
 
     #[test]
-    fn highlights_swift_and_logos() {
+    fn highlights_swift_logos_and_rust() {
         let swift = "import SwiftUI\nstruct AppView {}";
         let buf = RopeBuffer::from_str(swift);
         let mut engine = SyntaxEngine::new(LanguageId::Swift);
@@ -362,5 +693,14 @@ mod tests {
         lengine.parse_full(&lbuf);
         let lspans = lengine.highlight_line(0, logos, 0);
         assert!(lspans.iter().any(|s| s.kind == HighlightKind::LogosDirective));
+
+        let rust = "pub fn hello() -> String { // hi";
+        let rbuf = RopeBuffer::from_str(rust);
+        let mut rengine = SyntaxEngine::new(LanguageId::Rust);
+        rengine.parse_full(&rbuf);
+        let rspans = rengine.highlight_line(0, rust, 0);
+        assert!(rspans.iter().any(|s| s.kind == HighlightKind::Keyword));
+        assert!(rspans.iter().any(|s| s.kind == HighlightKind::Function));
+        assert!(rspans.iter().any(|s| s.kind == HighlightKind::Comment));
     }
 }

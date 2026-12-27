@@ -4,7 +4,7 @@ use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, W
 
 use crate::editor::buffer::RopeBuffer;
 use crate::editor::selection::Selection;
-use crate::editor::view::{EDITOR_LINE_HEIGHT, EditorView};
+use crate::editor::view::EditorView;
 
 pub fn byte_to_utf16(buf: &RopeBuffer, byte_idx: usize) -> usize {
     let clamped = byte_idx.min(buf.len_bytes());
@@ -142,7 +142,7 @@ impl EntityInputHandler for EditorView {
     ) -> Option<Bounds<Pixels>> {
         Some(Bounds::new(
             point(bounds.origin.x + px(68.0), bounds.origin.y + px(8.0)),
-            size(px(2.0), px(EDITOR_LINE_HEIGHT)),
+            size(px(2.0), px(self.line_height_px())),
         ))
     }
 

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -31,13 +33,46 @@ pub struct ProvisioningProfileInfo {
     pub entitlements_xml: String,
 }
 
+fn default_color_theme() -> String {
+    "zed-one-dark".to_owned()
+}
+
+fn default_line_height() -> f32 {
+    1.55
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub schema_version: u32,
+    /// Legacy UI font family field kept for backward compatibility with older configs.
     pub theme: String,
+    #[serde(default = "default_color_theme")]
+    pub color_theme: String,
     pub editor_font_family: String,
     pub editor_font_size: f32,
+    #[serde(default = "default_line_height")]
+    pub editor_line_height: f32,
     pub tab_size: u8,
+    #[serde(default = "default_true")]
+    pub font_ligatures: bool,
+    #[serde(default = "default_true")]
+    pub show_indent_guides: bool,
+    #[serde(default)]
+    pub show_invisibles: bool,
+    #[serde(default = "default_true")]
+    pub inline_diagnostics: bool,
+    #[serde(default = "default_true")]
+    pub auto_close_pairs: bool,
+    #[serde(default)]
+    pub format_on_save: bool,
+    #[serde(default = "default_true")]
+    pub lsp_enabled: bool,
+    #[serde(default)]
+    pub lsp_overrides: BTreeMap<String, String>,
     pub zsign_path: Option<HostPath>,
     pub wsl_distro_name: String,
     pub wsl_rootfs_dir: Option<HostPath>,
@@ -56,10 +91,20 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             schema_version: 1,
-            theme: "kyo-dark".to_owned(),
-            editor_font_family: "monospace".to_owned(),
-            editor_font_size: 13.5,
+            theme: "Onest".to_owned(),
+            color_theme: default_color_theme(),
+            editor_font_family: "Adwaita Mono".to_owned(),
+            editor_font_size: 14.0,
+            editor_line_height: default_line_height(),
             tab_size: 4,
+            font_ligatures: true,
+            show_indent_guides: true,
+            show_invisibles: false,
+            inline_diagnostics: true,
+            auto_close_pairs: true,
+            format_on_save: false,
+            lsp_enabled: true,
+            lsp_overrides: BTreeMap::new(),
             zsign_path: None,
             wsl_distro_name: "KyoLinux".to_owned(),
             wsl_rootfs_dir: None,

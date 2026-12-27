@@ -68,33 +68,11 @@ impl DocumentState {
     }
 
     pub fn lsp_language_id(&self) -> &'static str {
-        match self.language {
-            LanguageId::Swift => "swift",
-            LanguageId::ObjectiveC | LanguageId::Logos => "objective-c",
-            LanguageId::ObjectiveCpp | LanguageId::LogosCpp => "objective-cpp",
-            LanguageId::C => "c",
-            LanguageId::Cpp => "cpp",
-            LanguageId::Starlark => "starlark",
-            LanguageId::Json => "json",
-            LanguageId::Toml => "toml",
-            LanguageId::PlistXml => "xml",
-            LanguageId::Makefile => "makefile",
-            LanguageId::Shell => "shellscript",
-            LanguageId::PlainText => "plaintext",
-        }
+        self.language.lsp_id()
     }
 
     pub fn supports_lsp(&self) -> bool {
-        matches!(
-            self.language,
-            LanguageId::Swift
-                | LanguageId::ObjectiveC
-                | LanguageId::ObjectiveCpp
-                | LanguageId::C
-                | LanguageId::Cpp
-                | LanguageId::Logos
-                | LanguageId::LogosCpp
-        )
+        !crate::lsp::registry::LspServerKind::candidates_for_language(self.language).is_empty()
     }
 
     pub fn is_dirty(&self) -> bool {

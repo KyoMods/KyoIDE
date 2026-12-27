@@ -91,6 +91,12 @@ impl RopeBuffer {
         self.rope.byte_to_line(clamped)
     }
 
+    pub fn clamp_to_char_boundary(&self, byte_idx: usize) -> usize {
+        let clamped = byte_idx.min(self.rope.len_bytes());
+        let char_idx = self.rope.byte_to_char(clamped);
+        self.rope.char_to_byte(char_idx)
+    }
+
     pub fn line_to_byte(&self, line_idx: usize) -> usize {
         let clamped = line_idx.min(self.line_count().saturating_sub(1));
         self.rope.line_to_byte(clamped)

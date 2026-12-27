@@ -3,7 +3,7 @@ use std::sync::Arc;
 use gpui::{App, Global};
 
 use crate::app::fonts::FontChoice;
-use crate::app::theme::{Fonts, Theme};
+use crate::app::theme::{ColorThemeId, Fonts, Theme};
 use crate::config::models::AppConfig;
 use crate::config::secrets::{KeyringSecretStore, SecretStore};
 use crate::config::store::ConfigStore;
@@ -55,7 +55,13 @@ impl AppState {
             })
             .unwrap_or_default();
 
-        let fonts = Fonts::detect(cx, &config.theme, &config.editor_font_family);
+        let fonts = Fonts::detect(
+            cx,
+            &config.theme,
+            &config.editor_font_family,
+            config.font_ligatures,
+        );
+        let theme = Theme::from_id(ColorThemeId::from_id(&config.color_theme));
         let build_env = default_build_environment(&config.wsl_distro_name);
         let wsl_bootstrap: Arc<dyn WslBootstrapService> = Arc::new(DefaultWslBootstrapService::new());
         let known_hosts = config_store
@@ -79,7 +85,7 @@ impl AppState {
         let (ui_tx, ui_rx) = flume::bounded(2048);
 
         Self {
-            theme: Theme::default(),
+            theme,
             fonts,
             config_store,
             config,
@@ -102,6 +108,40 @@ impl AppState {
     pub fn set_ui_font(&mut self, choice: FontChoice) {
         self.fonts.set_ui_choice(choice);
         self.config.theme = choice.family().to_owned();
+        self.persist_config();
+    }
+
+    pub fn set_color_theme(&mut self, id: ColorThemeId) {
+        self.theme = Theme::from_id(id);
+        self.config.color_theme = id.id().to_owned();
+        self.persist_config();
+    }
+
+    pub fn set_editor_font_family(&mut self, family: impl Into<String>) {
+        let fam = family.into();
+        self.fonts.set_mono_family(fam.clone());
+        self.config.editor_font_family = fam;
+        self.persist_config();
+    }
+
+    pub fn set_editor_font_size(&mut self, size: f32) {
+        self.config.editor_font_size = size.clamp(10.0, 26.0);
+        self.persist_config();
+    }
+
+    pub fn set_editor_line_height(&mut self, ratio: f32) {
+        self.config.editor_line_height = ratio.clamp(1.2, 2.0);
+        self.persist_config();
+    }
+
+    pub fn set_tab_size(&mut self, size: u8) {
+        self.config.tab_size = size.clamp(2, 8);
+        self.persist_config();
+    }
+
+    pub fn set_font_ligatures(&mut self, enabled: bool) {
+        self.fonts.ligatures = enabled;
+        self.config.font_ligatures = enabled;
         self.persist_config();
     }
 

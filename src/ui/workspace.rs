@@ -97,6 +97,8 @@ pub struct WorkspaceView {
     watcher_cancel: Option<tokio_util::sync::CancellationToken>,
     lsp: Option<LspCoordinatorHandle>,
     lsp_diagnostics: HashMap<HostPath, Vec<UiDiagnostic>>,
+    lsp_availability: Vec<crate::lsp::registry::LspAvailability>,
+    lsp_server_statuses: HashMap<&'static str, LspStatus>,
     bottom_panel_visible: bool,
     active_profile: BuildProfile,
     bazel_remote_in_vm: bool,
@@ -305,6 +307,8 @@ impl WorkspaceView {
             watcher_cancel: None,
             lsp: None,
             lsp_diagnostics: HashMap::new(),
+            lsp_availability: Vec::new(),
+            lsp_server_statuses: HashMap::new(),
             bottom_panel_visible: true,
             active_profile: initial_profile,
             bazel_remote_in_vm: false,
@@ -459,12 +463,14 @@ impl WorkspaceView {
         }
         self.lsp_diagnostics.clear();
         self.sync_lsp_problems_panel(cx);
-        let (build_env, cancels, lsp_binary) = {
+        let (build_env, cancels, lsp_binary, lsp_enabled, lsp_overrides) = {
             let state = cx.global::<AppState>();
             (
                 Arc::clone(&state.build_env),
                 Arc::clone(&state.cancellations),
                 state.config.sourcekit_lsp_binary.clone(),
+                state.config.lsp_enabled,
+                state.config.lsp_overrides.clone(),
             )
         };
         let (_, lsp_cancel) = cancels.replace_slot(TaskSlot::LspServer);
@@ -474,6 +480,8 @@ impl WorkspaceView {
             path.clone(),
             build_env,
             lsp_binary,
+            lsp_enabled,
+            lsp_overrides,
             ui_tx,
             lsp_cancel,
         ));
@@ -558,6 +566,7 @@ impl WorkspaceView {
                 let lsp_open = if doc.supports_lsp() {
                     Some((
                         doc.path.clone(),
+                        doc.language,
                         doc.lsp_language_id().to_owned(),
                         doc.version(),
                         doc.buffer.full_string(),
@@ -568,11 +577,12 @@ impl WorkspaceView {
                 };
                 let entity = cx.new(|_| doc);
                 self.documents.push(entity);
-                if let Some((p, lang, ver, text, logos_map)) = lsp_open
+                if let Some((p, language, lang, ver, text, logos_map)) = lsp_open
                     && let Some(ref lsp) = self.lsp
                 {
                     lsp.send(LspCmd::DidOpen {
                         path: p,
+                        language,
                         language_id: lang,
                         version: ver,
                         text,
@@ -660,10 +670,14 @@ impl WorkspaceView {
                 EditorViewEvent::GotoDefinitionRequested { path, position } => {
                     this.request_lsp_goto_def(path.clone(), *position, cx);
                 }
+                EditorViewEvent::FormatRequested { path, tab_size } => {
+                    this.request_lsp_format(path.clone(), *tab_size, cx);
+                }
             });
             self._subscriptions.push(sub);
             self.editor_view = Some(view);
         }
+        self.sync_active_lsp_indicator(cx);
         self.sync_tab_bar(cx);
         cx.notify();
     }
@@ -759,6 +773,7 @@ impl WorkspaceView {
                     doc_id: doc.id,
                     title: doc.title.clone(),
                     dirty: doc.is_dirty(),
+                    tint_rgb: doc.language.file_tint(),
                 }
             })
             .collect();
@@ -1044,6 +1059,28 @@ impl WorkspaceView {
                         sb.lsp_status = status;
                         cx.notify();
                     });
+                    self.sync_active_lsp_indicator(cx);
+                }
+                UiEvent::LspServerStatusChanged { server_id, status } => {
+                    self.lsp_server_statuses.insert(server_id, status);
+                    if let Some(ref sm) = self.settings_modal {
+                        let statuses = self.lsp_server_statuses.clone();
+                        sm.update(cx, |m, cx| {
+                            m.lsp_statuses = statuses;
+                            cx.notify();
+                        });
+                    }
+                    self.sync_active_lsp_indicator(cx);
+                }
+                UiEvent::LspServersProbed(list) => {
+                    self.lsp_availability = list.clone();
+                    if let Some(ref sm) = self.settings_modal {
+                        sm.update(cx, |m, cx| {
+                            m.lsp_availability = list;
+                            cx.notify();
+                        });
+                    }
+                    self.sync_active_lsp_indicator(cx);
                 }
                 UiEvent::LspDiagnosticsUpdated { path, diagnostics } => {
                     if diagnostics.is_empty() {
@@ -1300,10 +1337,29 @@ impl WorkspaceView {
     }
 
     fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
-        let modal = cx.new(|_| SettingsModalView);
+        let modal = cx.new(|_| {
+            SettingsModalView::new(
+                self.lsp_availability.clone(),
+                self.lsp_server_statuses.clone(),
+            )
+        });
         let sub = cx.subscribe(&modal, |this, _, ev: &SettingsModalEvent, cx| match ev {
             SettingsModalEvent::Close => {
                 this.settings_modal = None;
+                cx.notify();
+            }
+            SettingsModalEvent::ThemeChanged => {
+                cx.notify();
+            }
+            SettingsModalEvent::LspConfigChanged => {
+                let (enabled, overrides) = {
+                    let cfg = &cx.global::<AppState>().config;
+                    (cfg.lsp_enabled, cfg.lsp_overrides.clone())
+                };
+                if let Some(ref lsp) = this.lsp {
+                    lsp.send(LspCmd::ReloadConfig { enabled, overrides });
+                }
+                this.sync_active_lsp_indicator(cx);
                 cx.notify();
             }
             SettingsModalEvent::VmAutoSetup => this.auto_setup_vm(cx),
@@ -3374,6 +3430,71 @@ impl WorkspaceView {
             }
         })
         .detach();
+    }
+
+    fn request_lsp_format(
+        &mut self,
+        path: HostPath,
+        tab_size: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lsp) = self.lsp.clone() else {
+            return;
+        };
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        lsp.send(LspCmd::Format {
+            path,
+            tab_size,
+            reply: reply_tx,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(edits) = reply_rx.recv_async().await
+                && !edits.is_empty()
+            {
+                let _ = this.update(cx, |ws, cx| {
+                    if let Some(ref ev) = ws.editor_view {
+                        ev.update(cx, |v, cx| v.apply_lsp_edits(edits, cx));
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn sync_active_lsp_indicator(&mut self, cx: &mut Context<Self>) {
+        let active_lang = self
+            .active_doc
+            .and_then(|id| self.documents.iter().find(|d| d.read(cx).id == id))
+            .map(|d| d.read(cx).language);
+        let lsp_enabled = cx.global::<AppState>().config.lsp_enabled;
+        let (srv_label, status) = match active_lang {
+            Some(lang) if lsp_enabled => {
+                if let Some((kind, _)) =
+                    crate::lsp::registry::select_server_for_language(lang, &self.lsp_availability)
+                {
+                    let spec = kind.spec();
+                    let st = self
+                        .lsp_server_statuses
+                        .get(spec.id)
+                        .copied()
+                        .unwrap_or(LspStatus::Stopped);
+                    (Some(spec.display_name.to_owned()), st)
+                } else {
+                    (None, LspStatus::Unavailable)
+                }
+            }
+            Some(_) => (None, LspStatus::Stopped),
+            None => (None, LspStatus::Stopped),
+        };
+        let root = self.open_project.clone();
+        self.status_bar.update(cx, |sb, cx| {
+            sb.lsp_server_name = srv_label.clone();
+            sb.lsp_status = status;
+            cx.notify();
+        });
+        if let Some(ref ev) = self.editor_view {
+            ev.update(cx, |v, cx| v.set_context(root, srv_label, status, cx));
+        }
     }
 
     fn sync_lsp_problems_panel(&mut self, cx: &mut Context<Self>) {

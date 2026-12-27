@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, EventEmitter, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Window, div, px,
+    Render, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
 use crate::app::app_state::AppState;
@@ -13,6 +13,7 @@ pub struct TabItem {
     pub doc_id: DocumentId,
     pub title: String,
     pub dirty: bool,
+    pub tint_rgb: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -60,10 +61,11 @@ impl Render for TabBarView {
             let close_id = tab.doc_id;
             div()
                 .id(("tab", idx))
+                .relative()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .h(px(32.0))
+                .h(px(34.0))
                 .px(px(12.0))
                 .bg(if is_active {
                     theme.bg_canvas
@@ -72,17 +74,24 @@ impl Render for TabBarView {
                 })
                 .border_r_1()
                 .border_color(theme.border_hairline)
-                .border_b_2()
-                .border_color(if is_active {
-                    theme.accent.into()
-                } else {
-                    Hsla::transparent_black()
-                })
                 .hover(move |s| s.bg(hover))
                 .cursor_pointer()
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(TabBarEvent::Select(doc_id));
                 }))
+                // Top accent line matching Zed's active tab indicator without clobbering right border color.
+                .when(is_active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.0))
+                            .bg(theme.accent),
+                    )
+                })
+                .child(div().size(px(6.0)).rounded_full().bg(rgb(tab.tint_rgb)))
                 .child(
                     div()
                         .font(fonts.ui(if is_active {
@@ -121,7 +130,7 @@ impl Render for TabBarView {
         div()
             .flex()
             .items_center()
-            .h(px(32.0))
+            .h(px(34.0))
             .w_full()
             .flex_shrink_0()
             .bg(theme.bg_sidebar)

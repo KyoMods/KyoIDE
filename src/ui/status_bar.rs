@@ -14,6 +14,7 @@ pub struct StatusBarView {
     pub syslog_active: bool,
     pub has_kvm: bool,
     pub lsp_status: LspStatus,
+    pub lsp_server_name: Option<String>,
     pub cursor_pos: Option<(usize, usize)>,
     pub active_language: Option<&'static str>,
 }
@@ -28,6 +29,7 @@ impl StatusBarView {
             syslog_active: false,
             has_kvm: false,
             lsp_status: LspStatus::Stopped,
+            lsp_server_name: None,
             cursor_pos: None,
             active_language: None,
         }
@@ -118,7 +120,12 @@ impl Render for StatusBarView {
                                 LspStatus::Crashed { .. } => theme.caution,
                                 _ => theme.text_muted,
                             })
-                            .child(self.lsp_status.short_label()),
+                            .child(
+                                self.lsp_server_name
+                                    .as_deref()
+                                    .map(|srv| format!("{srv} · {}", self.lsp_status.short_label()))
+                                    .unwrap_or_else(|| self.lsp_status.short_label().to_owned()),
+                            ),
                     )
                     .child(
                         div()

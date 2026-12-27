@@ -58,22 +58,51 @@ pub fn install(cx: &mut App) {
     }
 }
 
+const MONO_CANDIDATES: &[&str] = &[
+    "Zed Mono",
+    "Lilex",
+    "JetBrains Mono",
+    "JetBrainsMono Nerd Font Mono",
+    "Adwaita Mono",
+    "Cascadia Mono",
+    "Fira Code",
+    "Iosevka",
+    "MesloLGS Nerd Font Mono",
+    "MesloLGM Nerd Font Mono",
+    "FantasqueSansM Nerd Font Mono",
+    "Hack",
+    "Source Code Pro",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Consolas",
+    "monospace",
+];
+
+/// Returns installed monospace font families curated for crisp code rendering.
+pub fn available_mono_families(cx: &App) -> Vec<SharedString> {
+    let installed = cx.text_system().all_font_names();
+    let mut found: Vec<SharedString> = Vec::new();
+    for candidate in MONO_CANDIDATES {
+        if installed.iter().any(|n| n == candidate) {
+            found.push(SharedString::from((*candidate).to_owned()));
+        }
+    }
+    if found.is_empty() {
+        found.push(SharedString::from("monospace"));
+    }
+    found
+}
+
 /// Picks the best available monospace family on the host OS.
 pub fn detect_mono_family(cx: &App, preferred: &str) -> SharedString {
     let installed = cx.text_system().all_font_names();
-    for candidate in [
-        preferred,
-        "Adwaita Mono",
-        "JetBrains Mono",
-        "Cascadia Mono",
-        "Fira Code",
-        "DejaVu Sans Mono",
-        "Liberation Mono",
-        "Consolas",
-        "monospace",
-    ] {
-        if !candidate.is_empty() && installed.iter().any(|name| name == candidate) {
-            return SharedString::from(candidate.to_owned());
+    if !preferred.is_empty() && preferred != "monospace" && installed.iter().any(|n| n == preferred)
+    {
+        return SharedString::from(preferred.to_owned());
+    }
+    for candidate in MONO_CANDIDATES {
+        if installed.iter().any(|name| name == candidate) {
+            return SharedString::from((*candidate).to_owned());
         }
     }
     FontChoice::Onest.into()

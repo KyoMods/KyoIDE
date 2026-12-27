@@ -110,6 +110,13 @@ pub trait LspClient: Send + Sync {
     async fn completion(&self, path: &HostPath, pos: Position) -> KyoResult<Vec<CompletionItem>>;
     async fn hover(&self, path: &HostPath, pos: Position) -> KyoResult<Option<Hover>>;
     async fn goto_definition(&self, path: &HostPath, pos: Position) -> KyoResult<Vec<Location>>;
+    async fn format(
+        &self,
+        _path: &HostPath,
+        _tab_size: u32,
+    ) -> KyoResult<Vec<lsp_types::TextEdit>> {
+        Ok(Vec::new())
+    }
     async fn shutdown(&self) -> KyoResult<()>;
 }
 
@@ -179,21 +186,46 @@ impl LspSession {
 
 pub struct SourceKitLspClient {
     env: Arc<dyn BuildEnvironment>,
+    server_label: String,
     binary: String,
+    args: Vec<String>,
     session: Mutex<Option<Arc<LspSession>>>,
     encoding: SyncMutex<PositionEncoding>,
     sync_kind: SyncMutex<TextDocumentSyncKind>,
 }
 
+/// General JSON-RPC stdio LSP client supporting any registered language server.
+pub type StdioLspClient = SourceKitLspClient;
+
 impl SourceKitLspClient {
     pub fn new(env: Arc<dyn BuildEnvironment>, binary: Option<String>) -> Self {
+        Self::new_with_spec(
+            env,
+            "sourcekit-lsp",
+            binary.unwrap_or_else(|| "sourcekit-lsp".to_owned()),
+            Vec::new(),
+        )
+    }
+
+    pub fn new_with_spec(
+        env: Arc<dyn BuildEnvironment>,
+        server_label: impl Into<String>,
+        binary: String,
+        args: Vec<String>,
+    ) -> Self {
         Self {
             env,
-            binary: binary.unwrap_or_else(|| "sourcekit-lsp".to_owned()),
+            server_label: server_label.into(),
+            binary,
+            args,
             session: Mutex::new(None),
             encoding: SyncMutex::new(PositionEncoding::Utf16),
             sync_kind: SyncMutex::new(TextDocumentSyncKind::INCREMENTAL),
         }
+    }
+
+    pub fn server_label(&self) -> &str {
+        &self.server_label
     }
 
     async fn active_session(&self) -> KyoResult<Arc<LspSession>> {
@@ -340,16 +372,19 @@ impl LspClient for SourceKitLspClient {
         notify_tx: flume::Sender<LspNotification>,
         cancel: CancellationToken,
     ) -> KyoResult<()> {
-        let caps = self.env.probe_capabilities(cancel.clone()).await?;
-        let binary_available = if self.binary == "sourcekit-lsp" {
-            caps.has_sourcekit_lsp
-        } else {
-            PathBuf::from(&self.binary).exists()
+        let binary_available = if self.env.is_wsl() {
+            let probe = CommandSpec::new("command").arg("-v").arg(&self.binary);
+            self.env
+                .run_capture(probe, Duration::from_secs(3), cancel.clone())
+                .await
+                .is_ok_and(|(code, _, _)| code == 0)
                 || self
                     .env
                     .file_exists(&crate::types::EnvPath(self.binary.clone()), cancel.clone())
                     .await
                     .unwrap_or(false)
+        } else {
+            PathBuf::from(&self.binary).is_file() || which::which(&self.binary).is_ok()
         };
         if !binary_available {
             let _ = notify_tx
@@ -367,6 +402,9 @@ impl LspClient for SourceKitLspClient {
 
         let env_root = self.env.translator().host_to_env(workspace_root)?;
         let mut spec = CommandSpec::new(&self.binary);
+        for arg in &self.args {
+            spec.args.push(arg.clone());
+        }
         spec.cwd = Some(env_root);
         spec.stdin_piped = true;
 
@@ -394,9 +432,10 @@ impl LspClient for SourceKitLspClient {
         });
 
         let mut stderr_rx = raw.stderr_rx;
+        let err_label = self.server_label.clone();
         tokio::spawn(async move {
             while let Some(line) = stderr_rx.recv().await {
-                tracing::debug!(target: "sourcekit_lsp", "{line}");
+                tracing::debug!(server = %err_label, "{line}");
             }
         });
 
@@ -673,6 +712,38 @@ impl LspClient for SourceKitLspClient {
             }
         }
         Ok(translated)
+    }
+
+    async fn format(
+        &self,
+        path: &HostPath,
+        tab_size: u32,
+    ) -> KyoResult<Vec<lsp_types::TextEdit>> {
+        let session = self.active_session().await?;
+        let uri = self.host_path_to_env_uri(path)?;
+        let params = serde_json::to_value(lsp_types::DocumentFormattingParams {
+            text_document: TextDocumentIdentifier { uri },
+            options: lsp_types::FormattingOptions {
+                tab_size,
+                insert_spaces: true,
+                ..Default::default()
+            },
+            work_done_progress_params: Default::default(),
+        })
+        .map_err(|e| KyoError::Lsp {
+            code: "LSP_ENCODE_FAILED",
+            message: e.to_string(),
+        })?;
+        let val = session
+            .request("textDocument/formatting", params, Duration::from_secs(6))
+            .await?;
+        if val.is_null() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_value(val).map_err(|e| KyoError::Lsp {
+            code: "LSP_PARSE_FAILED",
+            message: e.to_string(),
+        })
     }
 
     async fn shutdown(&self) -> KyoResult<()> {

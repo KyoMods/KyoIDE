@@ -1,4 +1,5 @@
 pub mod buffer;
+pub mod edit_ops;
 pub mod history;
 pub mod input_handler;
 pub mod logos;
