@@ -22,7 +22,9 @@ use crate::device::manager::DeviceWatchEvent;
 use crate::editor::state::{DocumentId, DocumentState};
 use crate::editor::view::{EditorView, EditorViewEvent};
 use crate::lsp::client::{LspStatus, UiDiagnostic};
-use crate::lsp::coordinator::{LspCmd, LspCoordinatorHandle, spawn_lsp_coordinator};
+use crate::lsp::coordinator::{
+    LspCmd, LspCoordinatorConfig, LspCoordinatorHandle, spawn_lsp_coordinator,
+};
 use crate::lsp::diagnostics::ui_to_compiler_diagnostic;
 use crate::platform::environment::EnvCapabilities;
 use crate::platform::wsl_bootstrap::WslConfigPatch;
@@ -476,15 +478,15 @@ impl WorkspaceView {
         let (_, lsp_cancel) = cancels.replace_slot(TaskSlot::LspServer);
         let tokio_handle = GlobalTokio::handle(cx);
         let _guard = tokio_handle.enter();
-        self.lsp = Some(spawn_lsp_coordinator(
-            path.clone(),
-            build_env,
-            lsp_binary,
-            lsp_enabled,
-            lsp_overrides,
+        self.lsp = Some(spawn_lsp_coordinator(LspCoordinatorConfig {
+            workspace_root: path.clone(),
+            env: build_env,
+            legacy_sourcekit_binary: lsp_binary,
+            enabled: lsp_enabled,
+            overrides: lsp_overrides,
             ui_tx,
-            lsp_cancel,
-        ));
+            cancel: lsp_cancel,
+        }));
 
         self.toolbar.update(cx, |tb, cx| {
             tb.active_project_name = Some(proj_name.clone());
@@ -721,6 +723,55 @@ impl WorkspaceView {
             .documents
             .iter()
             .find(|d| d.read(cx).id == active_id)
+            .cloned()
+        else {
+            return;
+        };
+        let (format_on_save, tab_size) = {
+            let cfg = &cx.global::<AppState>().config;
+            (cfg.format_on_save, u32::from(cfg.tab_size.max(2)))
+        };
+        let (path, supports_lsp) = {
+            let d = doc.read(cx);
+            (d.path.clone(), d.supports_lsp())
+        };
+        if format_on_save && supports_lsp && let Some(lsp) = self.lsp.clone() {
+            let (reply_tx, reply_rx) = flume::bounded(1);
+            lsp.send(LspCmd::Format {
+                path,
+                tab_size,
+                reply: reply_tx,
+            });
+            cx.spawn(async move |this, cx| {
+                let edits = {
+                    let timer = cx.background_executor().timer(Duration::from_millis(1200));
+                    futures_util::future::select(
+                        Box::pin(reply_rx.recv_async()),
+                        Box::pin(timer),
+                    )
+                    .await
+                };
+                let _ = this.update(cx, |ws, cx| {
+                    if let futures_util::future::Either::Left((Ok(list), _)) = edits
+                        && !list.is_empty()
+                        && let Some(ref ev) = ws.editor_view
+                    {
+                        ev.update(cx, |v, cx| v.apply_lsp_edits(list, cx));
+                    }
+                    ws.commit_save_document(active_id, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+        self.commit_save_document(active_id, cx);
+    }
+
+    fn commit_save_document(&mut self, doc_id: DocumentId, cx: &mut Context<Self>) {
+        let Some(doc) = self
+            .documents
+            .iter()
+            .find(|d| d.read(cx).id == doc_id)
             .cloned()
         else {
             return;

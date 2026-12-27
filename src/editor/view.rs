@@ -105,11 +105,15 @@ pub struct EditorView {
     scroll_handle: UniformListScrollHandle,
     line_hits: Rc<RefCell<HashMap<usize, LineHitInfo>>>,
     caret_screen_pos: Rc<RefCell<Option<(Pixels, Pixels)>>>,
+    editor_bounds: Rc<RefCell<Bounds<Pixels>>>,
     pub marked_range: Option<Range<usize>>,
     dragging_selection: bool,
     autocomplete: Option<AutocompleteState>,
     hover_text: Option<String>,
     hover_line: Option<usize>,
+    hover_anchor: Option<(f32, f32)>,
+    hover_target: Option<(usize, usize)>,
+    hover_task: Option<gpui::Task<()>>,
     find: FindState,
     find_focused: bool,
     project_root: Option<HostPath>,
@@ -126,11 +130,15 @@ impl EditorView {
             scroll_handle: UniformListScrollHandle::new(),
             line_hits: Rc::new(RefCell::new(HashMap::new())),
             caret_screen_pos: Rc::new(RefCell::new(None)),
+            editor_bounds: Rc::new(RefCell::new(Bounds::default())),
             marked_range: None,
             dragging_selection: false,
             autocomplete: None,
             hover_text: None,
             hover_line: None,
+            hover_anchor: None,
+            hover_target: None,
+            hover_task: None,
             find: FindState::default(),
             find_focused: false,
             project_root: None,
@@ -193,15 +201,14 @@ impl EditorView {
     }
 
     pub fn set_hover(&mut self, hover: Option<Hover>, cx: &mut Context<Self>) {
-        let active_line = {
+        let target_line = self.hover_line.unwrap_or_else(|| {
             let doc = self.document.read(cx);
             doc.buffer.byte_to_line(doc.cursors.primary().head)
-        };
+        });
         let mut sections = Vec::new();
-        // Always include diagnostics for the line alongside LSP hover documentation.
         {
             let doc = self.document.read(cx);
-            if let Some(diags) = doc.diagnostics_by_line.get(&(active_line as u32)) {
+            if let Some(diags) = doc.diagnostics_by_line.get(&(target_line as u32)) {
                 for d in diags {
                     sections.push(d.message.clone());
                 }
@@ -216,11 +223,71 @@ impl EditorView {
         if sections.is_empty() {
             self.hover_text = None;
             self.hover_line = None;
+            self.hover_anchor = None;
         } else {
             self.hover_text = Some(sections.join("\n\n"));
-            self.hover_line = Some(active_line);
+            self.hover_line = Some(target_line);
         }
         cx.notify();
+    }
+
+    fn schedule_mouse_hover(
+        &mut self,
+        line_idx: usize,
+        raw_col: usize,
+        local_x: f32,
+        local_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.autocomplete.is_some() || self.dragging_selection {
+            return;
+        }
+        let bucket = (line_idx, raw_col / 2);
+        if self.hover_target == Some(bucket) {
+            return;
+        }
+        self.hover_target = Some(bucket);
+        self.hover_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(450))
+                .await;
+            let _ = this.update(cx, |ed, cx| {
+                let (diag_text, lsp_req) = {
+                    let doc = ed.document.read(cx);
+                    let diags = doc
+                        .diagnostics_by_line
+                        .get(&(line_idx as u32))
+                        .map(|ds| {
+                            ds.iter()
+                                .map(|d| d.message.clone())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .filter(|s| !s.is_empty());
+                    let req = doc.supports_lsp().then(|| {
+                        let byte = doc.buffer.clamp_to_char_boundary(
+                            doc.buffer.line_to_byte(line_idx) + raw_col,
+                        );
+                        let pos: Position =
+                            byte_to_lsp_pos(doc.buffer.rope(), byte, PositionEncoding::Utf16)
+                                .into();
+                        (doc.path.clone(), pos)
+                    });
+                    (diags, req)
+                };
+                ed.hover_line = Some(line_idx);
+                ed.hover_anchor = Some((local_x, local_y));
+                if let Some(msg) = diag_text {
+                    ed.hover_text = Some(msg);
+                    cx.notify();
+                } else {
+                    ed.hover_text = None;
+                }
+                if let Some((path, position)) = lsp_req {
+                    cx.emit(EditorViewEvent::HoverRequested { path, position });
+                }
+            });
+        }));
     }
 
     pub fn apply_lsp_edits(&mut self, mut edits: Vec<TextEdit>, cx: &mut Context<Self>) {
@@ -1347,7 +1414,7 @@ impl Render for EditorView {
                 )
         });
 
-        // Estimate cursor position for Zed-style cursor-anchored autocomplete & hover popovers.
+        // Exact cursor-anchored autocomplete & hover popovers clamped inside the editor viewport.
         let (caret_line_num, caret_col_chars) = {
             let doc = self.document.read(cx);
             let pos = doc.cursors.primary().head;
@@ -1356,14 +1423,39 @@ impl Render for EditorView {
             let col = doc.buffer.slice_string(start..pos).chars().count();
             (line, col)
         };
-        let char_adv = font_size * 0.60;
-        let est_left = (gutter_width + EDITOR_TEXT_LEFT_PAD + (caret_col_chars as f32) * char_adv)
-            .clamp(gutter_width + 8.0, 760.0);
+        let ed_bounds = *self.editor_bounds.borrow();
+        let ed_w: f32 = ed_bounds.size.width.into();
+        let ed_h: f32 = ed_bounds.size.height.into();
+        let (anchor_x, anchor_y) = if let Some((cx_pos, cy_pos)) = *self.caret_screen_pos.borrow() {
+            let ox: f32 = ed_bounds.origin.x.into();
+            let oy: f32 = ed_bounds.origin.y.into();
+            let rx: f32 = f32::from(cx_pos) - ox;
+            let ry: f32 = f32::from(cy_pos) - oy;
+            (rx, ry)
+        } else {
+            let char_adv = font_size * 0.60;
+            (
+                gutter_width + EDITOR_TEXT_LEFT_PAD + (caret_col_chars as f32) * char_adv,
+                44.0,
+            )
+        };
+        let max_left = if ed_w > 420.0 {
+            ed_w - 392.0
+        } else {
+            760.0
+        };
+        let ac_left = anchor_x.clamp(gutter_width + 4.0, max_left.max(gutter_width + 4.0));
         let ac_overlay = self.autocomplete.as_ref().map(|ac| {
             let max_visible = 9;
             let start = ac.selected.saturating_sub(max_visible - 1);
             let end = (start + max_visible).min(ac.items.len());
             let selected_idx = ac.selected;
+            let est_h = ((end - start) as f32) * 24.0 + 10.0;
+            let ac_top = if ed_h > 0.0 && anchor_y + line_height + est_h > ed_h {
+                (anchor_y - est_h - 4.0).max(4.0)
+            } else {
+                anchor_y + line_height + 2.0
+            };
             let hover_bg: Hsla = theme.bg_hover.into();
             let sel_bg: Hsla = theme.bg_selected.into();
             let items: Vec<(usize, &'static str, Hsla, String, Option<String>)> = ac.items
@@ -1384,8 +1476,8 @@ impl Render for EditorView {
 
             div()
                 .absolute()
-                .left(px(est_left))
-                .top(px(BREADCRUMB_HEIGHT + 44.0))
+                .left(px(ac_left))
+                .top(px(BREADCRUMB_HEIGHT + ac_top))
                 .w(px(380.0))
                 .py(px(4.0))
                 .rounded(theme.radius_sm())
@@ -1456,10 +1548,22 @@ impl Render for EditorView {
                 .hover_line
                 .unwrap_or(caret_line_num)
                 .saturating_add(1);
+            let (hx, hy) = self.hover_anchor.unwrap_or((anchor_x, anchor_y));
+            let h_max_left = if ed_w > 480.0 {
+                ed_w - 472.0
+            } else {
+                640.0
+            };
+            let h_left = hx.clamp(gutter_width + 8.0, h_max_left.max(gutter_width + 8.0));
+            let h_top = if ed_h > 0.0 && hy + line_height + 110.0 > ed_h {
+                (hy - 96.0).max(8.0)
+            } else {
+                hy + line_height + 4.0
+            };
             div()
                 .absolute()
-                .right(px(16.0))
-                .top(px(BREADCRUMB_HEIGHT + if self.find.open { 48.0 } else { 10.0 }))
+                .left(px(h_left))
+                .top(px(BREADCRUMB_HEIGHT + h_top))
                 .max_w(px(460.0))
                 .px(px(12.0))
                 .py(px(8.0))
@@ -1489,6 +1593,8 @@ impl Render for EditorView {
 
         let view_entity = cx.entity().clone();
         let focus_for_ime = self.focus_handle.clone();
+        let ed_bounds_cell = Rc::clone(&self.editor_bounds);
+        let ed_bounds_for_hover = Rc::clone(&self.editor_bounds);
         let space_advance = window
             .text_system()
             .shape_line(
@@ -1540,6 +1646,7 @@ impl Render for EditorView {
                         canvas(
                             |bounds, _, _| bounds,
                             move |bounds, _, window, cx| {
+                                *ed_bounds_cell.borrow_mut() = bounds;
                                 window.handle_input(
                                     &focus_for_ime,
                                     ElementInputHandler::new(bounds, view_entity),
@@ -1774,6 +1881,7 @@ impl Render for EditorView {
                                         let view_self_down = _this.focus_handle.clone();
                                         let editor_ent_down = cx.entity().clone();
                                         let editor_ent_move = cx.entity().clone();
+                                        let ed_bounds_hover = Rc::clone(&ed_bounds_for_hover);
                                         let mono_diag = mono.clone();
 
                                         div()
@@ -1859,9 +1967,6 @@ impl Render for EditorView {
                                                 },
                                             )
                                             .on_mouse_move(move |ev, _, cx| {
-                                                if !editor_ent_move.read(cx).dragging_selection {
-                                                    return;
-                                                }
                                                 let raw_col = hits_for_move
                                                     .borrow()
                                                     .get(&line_idx)
@@ -1883,6 +1988,19 @@ impl Render for EditorView {
                                                             })
                                                     })
                                                     .unwrap_or(0);
+                                                if !editor_ent_move.read(cx).dragging_selection {
+                                                    let eb = *ed_bounds_hover.borrow();
+                                                    let lx = f32::from(ev.position.x)
+                                                        - f32::from(eb.origin.x);
+                                                    let ly = f32::from(ev.position.y)
+                                                        - f32::from(eb.origin.y);
+                                                    editor_ent_move.update(cx, |ed, cx| {
+                                                        ed.schedule_mouse_hover(
+                                                            line_idx, raw_col, lx, ly, cx,
+                                                        );
+                                                    });
+                                                    return;
+                                                }
                                                 row_entity_doc_move.update(cx, |d, _| {
                                                     let b = d.buffer.line_to_byte(line_idx);
                                                     let raw_line =

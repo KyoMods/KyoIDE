@@ -108,53 +108,42 @@ struct ServerNotif {
     notif: LspNotification,
 }
 
+pub struct LspCoordinatorConfig {
+    pub workspace_root: HostPath,
+    pub env: Arc<dyn BuildEnvironment>,
+    pub legacy_sourcekit_binary: Option<String>,
+    pub enabled: bool,
+    pub overrides: BTreeMap<String, String>,
+    pub ui_tx: flume::Sender<UiEvent>,
+    pub cancel: CancellationToken,
+}
+
 /// Spawns the workspace-scoped multi-language LSP coordinator on the caller's Tokio runtime.
 /// Starts servers lazily on first opened file for each language, supports crash auto-restart
 /// with exponential backoff (`1s`, `3s`, `8s`, max 3 attempts), replays `didOpen`, and filters
 /// Logos directive parser errors via `LogosSourceMap`.
-pub fn spawn_lsp_coordinator(
-    workspace_root: HostPath,
-    env: Arc<dyn BuildEnvironment>,
-    legacy_sourcekit_binary: Option<String>,
-    enabled: bool,
-    overrides: BTreeMap<String, String>,
-    ui_tx: flume::Sender<UiEvent>,
-    cancel: CancellationToken,
-) -> LspCoordinatorHandle {
+pub fn spawn_lsp_coordinator(cfg: LspCoordinatorConfig) -> LspCoordinatorHandle {
     let (cmd_tx, cmd_rx) = flume::bounded::<LspCmd>(256);
     let handle = LspCoordinatorHandle {
         cmd_tx,
-        cancel: cancel.clone(),
+        cancel: cfg.cancel.clone(),
     };
 
-    tokio::spawn(run_coordinator(
-        workspace_root,
-        env,
-        legacy_sourcekit_binary,
-        enabled,
-        overrides,
-        cmd_rx,
-        ui_tx,
-        cancel,
-    ));
+    tokio::spawn(run_coordinator(cfg, cmd_rx));
 
     handle
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "coordinator actor owns workspace LSP wiring"
-)]
-async fn run_coordinator(
-    workspace_root: HostPath,
-    env: Arc<dyn BuildEnvironment>,
-    legacy_sourcekit_binary: Option<String>,
-    mut enabled: bool,
-    mut overrides: BTreeMap<String, String>,
-    cmd_rx: flume::Receiver<LspCmd>,
-    ui_tx: flume::Sender<UiEvent>,
-    cancel: CancellationToken,
-) {
+async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspCmd>) {
+    let LspCoordinatorConfig {
+        workspace_root,
+        env,
+        legacy_sourcekit_binary,
+        mut enabled,
+        mut overrides,
+        ui_tx,
+        cancel,
+    } = cfg;
     let (notif_tx, notif_rx) = flume::bounded::<ServerNotif>(512);
     let mut available: Vec<LspAvailability> =
         probe_all_servers(env.as_ref(), &overrides, legacy_sourcekit_binary.as_deref(), cancel.clone())
@@ -292,16 +281,14 @@ async fn run_coordinator(
                             continue;
                         };
                         doc_server.insert(path.clone(), kind);
-                        let slot = ensure_server_started(
-                            kind,
-                            binary,
-                            &mut servers,
-                            &env,
-                            &workspace_root,
-                            &notif_tx,
-                            &ui_tx,
-                            &cancel,
-                        ).await;
+                        let start_ctx = ServerStartCtx {
+                            env: &env,
+                            workspace_root: &workspace_root,
+                            notif_tx: &notif_tx,
+                            ui_tx: &ui_tx,
+                            cancel: &cancel,
+                        };
+                        let slot = ensure_server_started(kind, binary, &mut servers, &start_ctx).await;
                         if let Some(slot) = slot && slot.status == LspStatus::Ready {
                             let _ = slot.client.did_open(&path, &language_id, version, text).await;
                         }
@@ -431,16 +418,14 @@ async fn run_coordinator(
                             for (path, snap) in &open_docs {
                                 if let Some((kind, binary)) = select_server_for_language(snap.language, &available) {
                                     doc_server.insert(path.clone(), kind);
-                                    let slot = ensure_server_started(
-                                        kind,
-                                        binary,
-                                        &mut servers,
-                                        &env,
-                                        &workspace_root,
-                                        &notif_tx,
-                                        &ui_tx,
-                                        &cancel,
-                                    ).await;
+                                    let start_ctx = ServerStartCtx {
+                                        env: &env,
+                                        workspace_root: &workspace_root,
+                                        notif_tx: &notif_tx,
+                                        ui_tx: &ui_tx,
+                                        cancel: &cancel,
+                                    };
+                                    let slot = ensure_server_started(kind, binary, &mut servers, &start_ctx).await;
                                     if let Some(slot) = slot && slot.status == LspStatus::Ready {
                                         let _ = slot.client.did_open(
                                             path,
@@ -478,19 +463,19 @@ fn forward_notifications(
     });
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "helper centralizes lazy LSP startup"
-)]
+struct ServerStartCtx<'a> {
+    env: &'a Arc<dyn BuildEnvironment>,
+    workspace_root: &'a HostPath,
+    notif_tx: &'a flume::Sender<ServerNotif>,
+    ui_tx: &'a flume::Sender<UiEvent>,
+    cancel: &'a CancellationToken,
+}
+
 async fn ensure_server_started<'a>(
     kind: LspServerKind,
     binary: String,
     servers: &'a mut HashMap<LspServerKind, ServerSlot>,
-    env: &Arc<dyn BuildEnvironment>,
-    workspace_root: &HostPath,
-    notif_tx: &flume::Sender<ServerNotif>,
-    ui_tx: &flume::Sender<UiEvent>,
-    cancel: &CancellationToken,
+    ctx: &ServerStartCtx<'_>,
 ) -> Option<&'a mut ServerSlot> {
     if let std::collections::hash_map::Entry::Vacant(entry) = servers.entry(kind) {
         let args: Vec<String> = kind
@@ -499,14 +484,17 @@ async fn ensure_server_started<'a>(
             .map(|s| (*s).to_owned())
             .collect();
         let client = Arc::new(StdioLspClient::new_with_spec(
-            Arc::clone(env),
+            Arc::clone(ctx.env),
             kind.spec().id,
             binary,
             args,
         ));
         let (srv_tx, srv_rx) = flume::bounded::<LspNotification>(256);
-        forward_notifications(kind, srv_rx, notif_tx.clone());
-        let status = match client.start(workspace_root, srv_tx, cancel.clone()).await {
+        forward_notifications(kind, srv_rx, ctx.notif_tx.clone());
+        let status = match client
+            .start(ctx.workspace_root, srv_tx, ctx.cancel.clone())
+            .await
+        {
             Ok(()) => LspStatus::Ready,
             Err(err) => {
                 tracing::info!(%err, server = kind.spec().id, "LSP server did not start");
@@ -522,13 +510,14 @@ async fn ensure_server_started<'a>(
                 }
             }
         };
-        let _ = ui_tx
+        let _ = ctx
+            .ui_tx
             .send_async(UiEvent::LspServerStatusChanged {
                 server_id: kind.spec().id,
                 status,
             })
             .await;
-        let _ = ui_tx.send_async(UiEvent::LspStatusChanged(status)).await;
+        let _ = ctx.ui_tx.send_async(UiEvent::LspStatusChanged(status)).await;
         entry.insert(ServerSlot {
             client,
             status,
