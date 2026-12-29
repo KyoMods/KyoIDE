@@ -9,6 +9,7 @@ pub mod new_project_modal;
 pub mod settings_modal;
 pub mod sidebar_tree;
 pub mod signing_modal;
+pub mod simulator_view;
 pub mod ssh_console;
 pub mod status_bar;
 pub mod tab_bar;

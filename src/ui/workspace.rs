@@ -56,6 +56,7 @@ use crate::ui::new_project_modal::{NewProjectModal, NewProjectModalEvent};
 use crate::ui::settings_modal::{SettingsModalEvent, SettingsModalView};
 use crate::ui::sidebar_tree::{SidebarTreeEvent, SidebarTreeView};
 use crate::ui::signing_modal::{SigningModalEvent, SigningModalView};
+use crate::ui::simulator_view::{SimulatorView, SimulatorViewEvent};
 use crate::ui::ssh_console::SshConsoleEvent;
 use crate::ui::status_bar::{StatusBarEvent, StatusBarView};
 use crate::ui::tab_bar::{TabBarEvent, TabBarView, TabItem};
@@ -82,6 +83,7 @@ pub struct WorkspaceView {
     signing_modal: Option<Entity<SigningModalView>>,
     settings_window: Option<WindowHandle<SettingsModalView>>,
     vm_panel: Option<Entity<VmPanelView>>,
+    simulator_view: Option<Entity<SimulatorView>>,
     vnc_view: Option<Entity<VncView>>,
     xcode_xip_path: Option<HostPath>,
     wsl_wizard: Option<Entity<WslWizardModalView>>,
@@ -146,6 +148,7 @@ impl WorkspaceView {
                 ToolbarEvent::ToggleSyslog => this.toggle_syslog(cx),
                 ToolbarEvent::OpenSigning => this.open_signing_modal(cx),
                 ToolbarEvent::OpenVmPanel => this.open_vm_panel(cx),
+                ToolbarEvent::ToggleSimulator => this.toggle_simulator_view(cx),
                 ToolbarEvent::OpenSettings => this.open_settings_modal(cx),
                 ToolbarEvent::RequestQuit => this.request_quit(cx),
                 ToolbarEvent::RunClicked => this.handle_run_clicked(cx),
@@ -354,6 +357,7 @@ impl WorkspaceView {
             signing_modal: None,
             settings_window: None,
             vm_panel: None,
+            simulator_view: None,
             vnc_view: None,
             xcode_xip_path: None,
             wsl_wizard: None,
@@ -1183,6 +1187,10 @@ impl WorkspaceView {
                             cx.notify();
                         });
                     }
+                    if let Some(ref sim) = self.simulator_view {
+                        let alive = self.vm_alive;
+                        sim.update(cx, |s, cx| s.set_vm_alive(alive, cx));
+                    }
                     cx.notify();
                 }
                 UiEvent::BuildStateChanged(phase) => {
@@ -1853,6 +1861,10 @@ impl WorkspaceView {
             VmPanelEvent::OpenScreen => {
                 this.vm_panel = None;
                 this.open_vnc_view(cx);
+            }
+            VmPanelEvent::OpenSimulator => {
+                this.vm_panel = None;
+                this.open_simulator_view(cx);
             }
             VmPanelEvent::OpenSsh => {
                 this.vm_panel = None;
@@ -2938,13 +2950,104 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn open_simulator_view(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref existing) = self.simulator_view {
+            let alive = self.vm_alive;
+            existing.update(cx, |sim, cx| {
+                sim.set_vm_alive(alive, cx);
+                if alive {
+                    sim.refresh_devices(cx);
+                }
+            });
+            self.toolbar.update(cx, |tb, cx| {
+                tb.simulator_open = true;
+                cx.notify();
+            });
+            cx.notify();
+            return;
+        }
+        let alive = self.vm_alive;
+        let view = cx.new(|cx| SimulatorView::new(alive, cx));
+        let sub = cx.subscribe(&view, |this, _, ev: &SimulatorViewEvent, cx| match ev {
+            SimulatorViewEvent::Close => {
+                this.simulator_view = None;
+                this.toolbar.update(cx, |tb, cx| {
+                    tb.simulator_open = false;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            SimulatorViewEvent::OpenInteractiveVnc { udid } => {
+                this.open_vnc_for_simulator(udid.clone(), cx);
+            }
+            SimulatorViewEvent::OpenVmPanel => {
+                this.open_vm_panel(cx);
+            }
+            SimulatorViewEvent::Toast(toast) => {
+                let ui_tx = cx.global::<AppState>().ui_tx.clone();
+                let _ = ui_tx.try_send(UiEvent::Toast(toast.clone()));
+            }
+        });
+        self._subscriptions.push(sub);
+        self.simulator_view = Some(view);
+        self.toolbar.update(cx, |tb, cx| {
+            tb.simulator_open = true;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn toggle_simulator_view(&mut self, cx: &mut Context<Self>) {
+        if self.simulator_view.take().is_some() {
+            self.toolbar.update(cx, |tb, cx| {
+                tb.simulator_open = false;
+                cx.notify();
+            });
+            cx.notify();
+        } else {
+            self.open_simulator_view(cx);
+        }
+    }
+
+    fn open_vnc_for_simulator(&mut self, udid: Option<String>, cx: &mut Context<Self>) {
+        if self.vm_alive {
+            let state = cx.global::<AppState>();
+            if let Some(cfg) = state.config.vm.clone()
+                && let Some(store) = state.config_store.as_ref()
+            {
+                let known_hosts = store.config_dir().join("known_hosts").0;
+                let ui_tx = state.ui_tx.clone();
+                let session = crate::vm::simulator::SimulatorSession::from_vm_config(&cfg, known_hosts);
+                let cancel = tokio_util::sync::CancellationToken::new();
+                GlobalTokio::spawn_detached(cx, async move {
+                    if let Err(err) = session.open_simulator_gui(udid.as_deref(), cancel).await {
+                        let _ = ui_tx.try_send(UiEvent::Toast(ToastMessage {
+                            id: 0,
+                            kind: ToastKind::Warning,
+                            title: "Could not launch Simulator.app".to_owned(),
+                            detail: Some(err.to_string()),
+                        }));
+                    }
+                });
+            }
+        }
+        self.open_vnc_view(cx);
+    }
+
     fn open_vnc_view(&mut self, cx: &mut Context<Self>) {
         if let Some(ref existing) = self.vnc_view {
             existing.update(cx, |v, cx| v.connect(cx));
             cx.notify();
             return;
         }
-        let view = cx.new(|cx| VncView::new("127.0.0.1".to_owned(), 5900, cx));
+        let port = cx
+            .global::<AppState>()
+            .config
+            .vm
+            .as_ref()
+            .and_then(|v| v.vnc_port)
+            .unwrap_or(5900);
+        let view = cx.new(|cx| VncView::new("127.0.0.1".to_owned(), port, cx));
         let sub = cx.subscribe(&view, |this, _, ev: &VncViewEvent, cx| match ev {
             VncViewEvent::Close => {
                 this.vnc_view = None;
@@ -4378,7 +4481,15 @@ impl Render for WorkspaceView {
                 }
             }))
             .child(self.toolbar.clone())
-            .child(body)
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(body)
+                    .when_some(self.simulator_view.clone(), |el, sim| el.child(sim)),
+            )
             .child(self.status_bar.clone())
             .when_some(self.new_project_modal.clone(), |el, modal| {
                 el.child(

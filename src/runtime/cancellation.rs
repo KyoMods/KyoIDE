@@ -12,6 +12,7 @@ pub enum TaskSlot {
     ActiveDeploy,
     BuildLogWatch,
     DeviceWatch,
+    SimulatorStream,
     Syslog(DeviceId),
     VmLifecycle,
     LspServer,

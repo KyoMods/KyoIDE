@@ -332,17 +332,22 @@ impl VmController for QemuAnathemaController {
         tokio::spawn(async move {
             let mut seq = 1u64;
             while let Some(line) = proc.output_rx.recv().await {
-                let (level, text) = match line {
+                let (level, raw) = match line {
                     OutputLine::Stdout(s) => (LogLevel::Info, s),
                     OutputLine::Stderr(s) => (LogLevel::Warn, s),
                 };
+                let cleaned = crate::build::diagnostic_parser::strip_ansi_codes(&raw);
+                let text = cleaned.trim_end_matches('\r').trim();
+                if text.is_empty() {
+                    continue;
+                }
                 let _ = serial_tx.try_send(LogEntry {
                     seq,
                     timestamp_ms: chrono::Utc::now().timestamp_millis(),
                     stream: LogStreamKind::VmSerial,
                     level,
                     process: Some("qemu".to_owned()),
-                    message: text,
+                    message: text.to_owned(),
                 });
                 seq += 1;
             }

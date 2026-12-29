@@ -21,6 +21,7 @@ pub enum VmPanelEvent {
     AutoSetup,
     BootVnc,
     OpenScreen,
+    OpenSimulator,
     OpenSsh,
     ConfirmMacosInstalled,
     CopySshCommand,
@@ -94,6 +95,7 @@ impl Render for VmPanelView {
         let entity_auto = entity.clone();
         let entity_boot_vnc = entity.clone();
         let entity_screen = entity.clone();
+        let entity_sim = entity.clone();
         let entity_open_ssh = entity.clone();
         let entity_confirm = entity.clone();
         let entity_copy_ssh = entity.clone();
@@ -424,6 +426,14 @@ impl Render for VmPanelView {
                                 .label("Stop VM")
                                 .on_click(move |_, _, cx| {
                                     entity_stop.update(cx, |_, cx| cx.emit(VmPanelEvent::StopVm));
+                                }),
+                        )
+                        .child(
+                            Button::new("vm-open-sim")
+                                .label("Simulator")
+                                .on_click(move |_, _, cx| {
+                                    entity_sim
+                                        .update(cx, |_, cx| cx.emit(VmPanelEvent::OpenSimulator));
                                 }),
                         )
                         .child(

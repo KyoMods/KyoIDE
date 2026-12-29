@@ -20,6 +20,7 @@ pub enum ToolbarEvent {
     ToggleSyslog,
     OpenSigning,
     OpenVmPanel,
+    ToggleSimulator,
     OpenSettings,
     RequestQuit,
     RunClicked,
@@ -33,6 +34,7 @@ pub struct ToolbarView {
     pub active_profile: BuildProfile,
     pub bazel_remote_in_vm: bool,
     pub syslog_active: bool,
+    pub simulator_open: bool,
     pub sidebar_visible: bool,
     pub device_picker: Entity<DevicePickerView>,
 }
@@ -45,6 +47,7 @@ impl ToolbarView {
             active_profile: BuildProfile::Xtool,
             bazel_remote_in_vm: false,
             syslog_active: false,
+            simulator_open: false,
             sidebar_visible: true,
             device_picker,
         }
@@ -396,6 +399,43 @@ impl Render for ToolbarView {
                         }
 
                         row.child(
+                                div()
+                                    .id("sim-toggle-btn")
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .bg(if self.simulator_open {
+                                        theme.bg_selected
+                                    } else {
+                                        theme.bg_badge
+                                    })
+                                    .hover(move |s| s.bg(hover))
+                                    .rounded(theme.radius_sm())
+                                    .font(fonts.ui(FontWeight::MEDIUM))
+                                    .text_size(px(11.5))
+                                    .text_color(if self.simulator_open {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ToolbarEvent::ToggleSimulator);
+                                    }))
+                                    .child(icon(
+                                        Icon::Smartphone,
+                                        12.0,
+                                        if self.simulator_open {
+                                            theme.accent
+                                        } else {
+                                            theme.text_muted
+                                        },
+                                    ))
+                                    .child("Sim"),
+                            )
+                            .child(
                                 div()
                                     .id("signing-btn")
                                     .h(px(24.0))

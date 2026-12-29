@@ -6,6 +6,7 @@ pub mod kvm_probe;
 pub mod qemu_controller;
 pub mod qmp_client;
 pub mod shared_dir;
+pub mod simulator;
 #[cfg(feature = "simulator-vnc")]
 pub mod simulator_stream;
 pub mod ssh_client;

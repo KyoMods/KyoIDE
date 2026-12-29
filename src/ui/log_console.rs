@@ -729,6 +729,7 @@ impl Render for LogConsoleView {
 
                                 div()
                                     .id((list_id, 10_000usize + row_idx))
+                                    .w_full()
                                     .flex()
                                     .items_center()
                                     .gap(px(10.0))

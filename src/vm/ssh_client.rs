@@ -325,6 +325,58 @@ impl SshBuildClient {
         })
     }
 
+    /// Executes a command over the pooled SSH session and captures raw stdout bytes
+    /// (bounded to `max_bytes`) along with a trimmed stderr tail.
+    pub async fn exec_capture_bytes(
+        &self,
+        cmd: &str,
+        max_bytes: usize,
+        cancel: CancellationToken,
+    ) -> KyoResult<(i32, Vec<u8>, String)> {
+        let session = self.connect_or_reuse().await?;
+        let mut ch = session.channel_open_session().await.map_err(|e| KyoError::Vm {
+            code: "VM_SSH_CHANNEL_FAILED",
+            message: e.to_string(),
+        })?;
+        ch.exec(true, cmd).await.map_err(|e| KyoError::Vm {
+            code: "VM_SSH_EXEC_FAILED",
+            message: e.to_string(),
+        })?;
+
+        let mut stdout = Vec::new();
+        let mut stderr_tail = String::new();
+        let mut exit_code: i32 = -1;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = ch.close().await;
+                    return Err(KyoError::Cancelled);
+                }
+                msg = ch.wait() => match msg {
+                    Some(russh::ChannelMsg::Data { data }) => {
+                        if stdout.len() + data.len() > max_bytes {
+                            let _ = ch.close().await;
+                            return Err(KyoError::Vm {
+                                code: "VM_SSH_OUTPUT_TOO_LARGE",
+                                message: format!("Remote output exceeded {max_bytes} bytes"),
+                            });
+                        }
+                        stdout.extend_from_slice(&data);
+                    }
+                    Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                        append_tail(&mut stderr_tail, &String::from_utf8_lossy(&data), 4096, 3072);
+                    }
+                    Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
+                        exit_code = exit_status as i32;
+                    }
+                    None => break,
+                    _ => {}
+                }
+            }
+        }
+        Ok((exit_code, stdout, stderr_tail))
+    }
+
     async fn open_sftp(&self) -> KyoResult<SftpSession> {
         let session = self.connect_or_reuse().await?;
         let ch = session.channel_open_session().await.map_err(|e| KyoError::Vm {
