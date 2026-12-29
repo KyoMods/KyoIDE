@@ -34,10 +34,11 @@ pub fn word_bounds_at(buf: &RopeBuffer, byte_pos: usize) -> Range<usize> {
         let s = line_start + chars[idx].0;
         let e = s + chars[idx].1.len_utf8();
         return s..e;
-    } else {
-        let last = chars.pop().expect("non-empty chars");
+    } else if let Some(last) = chars.pop() {
         let s = line_start + last.0;
         return s..(s + last.1.len_utf8());
+    } else {
+        return clamped..clamped;
     };
 
     let mut start_i = anchor;

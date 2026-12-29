@@ -8,6 +8,7 @@ use gpui::{
 
 use crate::app::app_state::AppState;
 use crate::types::{ToastKind, ToastMessage};
+use crate::ui::icon::{Icon, icon};
 
 pub struct ToastHost {
     toasts: Vec<ToastMessage>,
@@ -59,7 +60,8 @@ impl Render for ToastHost {
             .map(|toast| {
                 let id = toast.id;
                 let indicator = match toast.kind {
-                    ToastKind::Info | ToastKind::Success => theme.accent,
+                    ToastKind::Info => theme.accent,
+                    ToastKind::Success => theme.success,
                     ToastKind::Warning => theme.caution,
                     ToastKind::Error => theme.danger,
                 };
@@ -74,7 +76,7 @@ impl Render for ToastHost {
                     .bg(theme.bg_overlay)
                     .border_1()
                     .border_color(theme.border_strong)
-                    .rounded(px(10.0))
+                    .rounded(px(8.0))
                     .shadow(theme.shadow_overlay())
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -84,15 +86,25 @@ impl Render for ToastHost {
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap(px(8.0))
-                            .child(div().w(px(2.0)).h(px(12.0)).rounded_full().bg(indicator))
                             .child(
                                 div()
-                                    .font(fonts.ui(FontWeight::MEDIUM))
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_primary)
-                                    .child(toast.title.clone()),
-                            ),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .min_w_0()
+                                    .child(div().w(px(2.5)).h(px(12.0)).rounded_full().bg(indicator))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font(fonts.ui(FontWeight::MEDIUM))
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .child(toast.title.clone()),
+                                    ),
+                            )
+                            .child(icon(Icon::Close, 11.0, theme.text_muted)),
                     )
                     .when_some(toast.detail.clone(), |el, detail| {
                         el.child(

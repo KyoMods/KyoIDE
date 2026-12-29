@@ -16,6 +16,53 @@ use crate::error::{KyoError, KyoResult};
 use crate::types::{HostPath, LogEntry, LogLevel, LogStreamKind, VmPath};
 use crate::vm::controller::RemoteExecOutput;
 
+/// Appends `text` to `tail`, keeping at most `max_bytes` while always splitting on UTF-8 char boundaries.
+fn append_tail(tail: &mut String, text: &str, max_bytes: usize, trim_to: usize) {
+    tail.push_str(text);
+    tail.push('\n');
+    if tail.len() > max_bytes {
+        let mut drain = tail.len().saturating_sub(trim_to);
+        while drain < tail.len() && !tail.is_char_boundary(drain) {
+            drain += 1;
+        }
+        tail.drain(..drain);
+    }
+}
+
+/// Drains complete lines separated by `\n` (normalizing `\r\n` and bare `\r` progress updates) from `pending`.
+fn drain_complete_lines(pending: &mut String) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(pos) = pending.find('\n') {
+        let raw = pending[..pos].trim_end_matches('\r');
+        // Keep only the last segment when a tool overwrites a line with `\r`.
+        let line = raw.rsplit('\r').next().unwrap_or(raw);
+        lines.push(line.to_owned());
+        pending.drain(..=pos);
+    }
+    lines
+}
+
+/// Builds GNU/BSD tar arguments for syncing `local_dir` without excluding nested `bazel-*` source directories.
+fn tar_sync_args(local_dir: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "-C".into(),
+        local_dir.as_os_str().to_os_string(),
+        "--exclude=.git".into(),
+        "--exclude=target".into(),
+        "--exclude=DerivedData".into(),
+        "--exclude=.build".into(),
+        "--exclude=node_modules".into(),
+        "--exclude=.DS_Store".into(),
+        "--exclude=.kyoide/out".into(),
+        // Anchor Bazel output symlinks to the workspace root so subdirs like `build-system/bazel-rules` survive sync.
+        "--anchored".into(),
+        "--exclude=./bazel-*".into(),
+        "-cf".into(),
+        "-".into(),
+        ".".into(),
+    ]
+}
+
 /// Strictly quotes a string for safe inclusion inside a POSIX remote shell command.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -199,6 +246,9 @@ impl SshBuildClient {
         })?;
 
         let mut stdout_tail = String::new();
+        let mut stderr_tail = String::new();
+        let mut stdout_pending = String::new();
+        let mut stderr_pending = String::new();
         let mut exit_code: i32 = -1;
         loop {
             tokio::select! {
@@ -208,34 +258,30 @@ impl SshBuildClient {
                 }
                 msg = ch.wait() => match msg {
                     Some(russh::ChannelMsg::Data { data }) => {
-                        let chunk = String::from_utf8_lossy(&data);
-                        for line in chunk.lines() {
-                            if stdout_tail.len() > 4096 {
-                                let drain = stdout_tail.len() - 2048;
-                                stdout_tail.drain(..drain);
-                            }
-                            stdout_tail.push_str(line);
-                            stdout_tail.push('\n');
+                        stdout_pending.push_str(&String::from_utf8_lossy(&data));
+                        for line in drain_complete_lines(&mut stdout_pending) {
+                            append_tail(&mut stdout_tail, &line, 16_384, 12_288);
                             let _ = log_tx.try_send(LogEntry {
                                 seq: self.next_seq(),
                                 timestamp_ms: chrono::Utc::now().timestamp_millis(),
                                 stream: LogStreamKind::VmSerial,
                                 level: LogLevel::Info,
                                 process: Some("anathema".to_owned()),
-                                message: line.to_owned(),
+                                message: line,
                             });
                         }
                     }
                     Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
-                        let chunk = String::from_utf8_lossy(&data);
-                        for line in chunk.lines() {
+                        stderr_pending.push_str(&String::from_utf8_lossy(&data));
+                        for line in drain_complete_lines(&mut stderr_pending) {
+                            append_tail(&mut stderr_tail, &line, 16_384, 12_288);
                             let _ = log_tx.try_send(LogEntry {
                                 seq: self.next_seq(),
                                 timestamp_ms: chrono::Utc::now().timestamp_millis(),
                                 stream: LogStreamKind::BuildStderr,
                                 level: LogLevel::Warn,
                                 process: Some("anathema".to_owned()),
-                                message: line.to_owned(),
+                                message: line,
                             });
                         }
                     }
@@ -247,10 +293,35 @@ impl SshBuildClient {
                 }
             }
         }
+        let rem_out = stdout_pending.trim_matches(['\r', '\n']);
+        if !rem_out.is_empty() {
+            append_tail(&mut stdout_tail, rem_out, 16_384, 12_288);
+            let _ = log_tx.try_send(LogEntry {
+                seq: self.next_seq(),
+                timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                stream: LogStreamKind::VmSerial,
+                level: LogLevel::Info,
+                process: Some("anathema".to_owned()),
+                message: rem_out.to_owned(),
+            });
+        }
+        let rem_err = stderr_pending.trim_matches(['\r', '\n']);
+        if !rem_err.is_empty() {
+            append_tail(&mut stderr_tail, rem_err, 16_384, 12_288);
+            let _ = log_tx.try_send(LogEntry {
+                seq: self.next_seq(),
+                timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                stream: LogStreamKind::BuildStderr,
+                level: LogLevel::Warn,
+                process: Some("anathema".to_owned()),
+                message: rem_err.to_owned(),
+            });
+        }
 
         Ok(RemoteExecOutput {
             exit_code,
             stdout_tail,
+            stderr_tail,
         })
     }
 
@@ -379,21 +450,7 @@ impl SshBuildClient {
 
         let mut tar_cmd = Command::new(tar_bin);
         tar_cmd
-            .arg("-C")
-            .arg(local_dir.as_path())
-            .args([
-                "--exclude=.git",
-                "--exclude=bazel-*",
-                "--exclude=target",
-                "--exclude=DerivedData",
-                "--exclude=.build",
-                "--exclude=node_modules",
-                "--exclude=.DS_Store",
-                "--exclude=.kyoide/out",
-                "-cf",
-                "-",
-                ".",
-            ])
+            .args(tar_sync_args(local_dir.as_path()))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -762,18 +819,120 @@ impl SshBuildClient {
             if let Some(parent) = local_dest.as_path().parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            let mut src = sftp.open(remote_path.as_str()).await.map_err(|e| KyoError::Vm {
-                code: "VM_SFTP_OPEN_FAILED",
-                message: format!("{}: {e}", remote_path.as_str()),
-            })?;
-            let mut bytes = Vec::new();
-            src.read_to_end(&mut bytes).await.map_err(|e| KyoError::Vm {
-                code: "VM_SFTP_READ_FAILED",
-                message: e.to_string(),
-            })?;
-            tokio::fs::write(local_dest.as_path(), bytes).await?;
-            Ok(())
+            // Stream large IPA artifacts over OpenSSH to avoid russh 0.50's 1 GiB rekey stall and OOM.
+            if let Ok(ssh_bin) = which::which("ssh") {
+                return self
+                    .download_file_via_openssh(ssh_bin, remote_path, local_dest, cancel)
+                    .await;
+            }
+            download_file_streaming_sftp(&sftp, remote_path.as_str(), local_dest.as_path(), &cancel)
+                .await
         }
+    }
+
+    async fn download_file_via_openssh(
+        &self,
+        ssh_bin: PathBuf,
+        remote_path: &VmPath,
+        local_dest: &HostPath,
+        cancel: CancellationToken,
+    ) -> KyoResult<()> {
+        use std::process::Stdio;
+        use tokio::process::Command;
+
+        let openssh_kh = self
+            .known_hosts_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("openssh_known_hosts");
+        let mut cmd = Command::new(ssh_bin);
+        cmd.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=4",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+        ])
+        .arg(format!("UserKnownHostsFile={}", openssh_kh.to_string_lossy()))
+        .arg("-i")
+        .arg(self.key_path.as_path())
+        .arg("-p")
+        .arg(self.port.to_string())
+        .arg(format!("{}@{}", self.user, self.host))
+        .arg(format!("cat {}", shell_quote(remote_path.as_str())))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| KyoError::Vm {
+            code: "VM_SSH_DOWNLOAD_FAILED",
+            message: format!("Failed to spawn ssh: {e}"),
+        })?;
+        let mut stdout = child.stdout.take().ok_or_else(|| KyoError::Vm {
+            code: "VM_SSH_DOWNLOAD_FAILED",
+            message: "ssh stdout pipe unavailable".to_owned(),
+        })?;
+        let stderr_task = child.stderr.take().map(|mut err| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = err.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() < 4096 {
+                        let keep = (4096 - buf.len()).min(n);
+                        buf.extend_from_slice(&tmp[..keep]);
+                    }
+                }
+                String::from_utf8_lossy(&buf).trim().to_owned()
+            })
+        });
+
+        let mut dst = tokio::fs::File::create(local_dest.as_path()).await?;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            if cancel.is_cancelled() {
+                let _ = child.kill().await;
+                let _ = tokio::fs::remove_file(local_dest.as_path()).await;
+                return Err(KyoError::Cancelled);
+            }
+            let n = stdout.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n]).await?;
+        }
+        dst.flush().await?;
+        let status = child.wait().await.map_err(|e| KyoError::Vm {
+            code: "VM_SSH_DOWNLOAD_FAILED",
+            message: e.to_string(),
+        })?;
+        if !status.success() {
+            let _ = tokio::fs::remove_file(local_dest.as_path()).await;
+            let err_msg = match stderr_task {
+                Some(t) => t.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            return Err(KyoError::Vm {
+                code: "VM_SSH_DOWNLOAD_FAILED",
+                message: if err_msg.is_empty() {
+                    format!("ssh download exited with {status}")
+                } else {
+                    format!("ssh download exited with {status}: {err_msg}")
+                },
+            });
+        }
+        Ok(())
     }
 }
 
@@ -847,6 +1006,36 @@ fn upload_dir_inner<'a>(
     })
 }
 
+async fn download_file_streaming_sftp(
+    sftp: &SftpSession,
+    remote_path: &str,
+    local_dest: &Path,
+    cancel: &CancellationToken,
+) -> KyoResult<()> {
+    let mut src = sftp.open(remote_path).await.map_err(|e| KyoError::Vm {
+        code: "VM_SFTP_OPEN_FAILED",
+        message: format!("{remote_path}: {e}"),
+    })?;
+    let mut dst = tokio::fs::File::create(local_dest).await?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            let _ = tokio::fs::remove_file(local_dest).await;
+            return Err(KyoError::Cancelled);
+        }
+        let n = src.read(&mut buf).await.map_err(|e| KyoError::Vm {
+            code: "VM_SFTP_READ_FAILED",
+            message: e.to_string(),
+        })?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n]).await?;
+    }
+    dst.flush().await?;
+    Ok(())
+}
+
 fn download_dir_inner<'a>(
     sftp: &'a SftpSession,
     remote_dir: &'a str,
@@ -878,16 +1067,7 @@ fn download_dir_inner<'a>(
             if entry.file_type().is_dir() {
                 download_dir_inner(sftp, &r_child, &l_child, cancel).await?;
             } else {
-                let mut src = sftp.open(&r_child).await.map_err(|e| KyoError::Vm {
-                    code: "VM_SFTP_OPEN_FAILED",
-                    message: format!("{r_child}: {e}"),
-                })?;
-                let mut bytes = Vec::new();
-                src.read_to_end(&mut bytes).await.map_err(|e| KyoError::Vm {
-                    code: "VM_SFTP_READ_FAILED",
-                    message: e.to_string(),
-                })?;
-                tokio::fs::write(&l_child, bytes).await?;
+                download_file_streaming_sftp(sftp, &r_child, &l_child, cancel).await?;
             }
         }
         Ok(())
@@ -902,5 +1082,30 @@ mod tests {
     fn quotes_posix_shell_arguments_safely() {
         assert_eq!(shell_quote("MyApp"), "'MyApp'");
         assert_eq!(shell_quote("a'b; rm -rf /"), "'a'\\''b; rm -rf /'");
+    }
+
+    #[test]
+    fn tar_sync_anchors_bazel_exclude_to_root() {
+        let args: Vec<String> = tar_sync_args(Path::new("/work/App"))
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == "--anchored"));
+        assert!(args.iter().any(|a| a == "--exclude=./bazel-*"));
+        assert!(!args.iter().any(|a| a == "--exclude=bazel-*"));
+    }
+
+    #[test]
+    fn drain_complete_lines_and_append_tail_preserve_utf8() {
+        let mut pending = "alpha\r\nstep 1\rstep 2\npart".to_owned();
+        let lines = drain_complete_lines(&mut pending);
+        assert_eq!(lines, vec!["alpha", "step 2"]);
+        assert_eq!(pending, "part");
+
+        let mut tail = String::new();
+        for _ in 0..20 {
+            append_tail(&mut tail, "ошибка компиляции 🔧", 64, 32);
+        }
+        assert!(tail.len() <= 64);
     }
 }

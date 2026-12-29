@@ -315,6 +315,30 @@ pub fn select_server_for_language(
     None
 }
 
+/// Picks `clangd` ahead of `sourcekit-lsp` for Objective-C/Logos/C-family files when a
+/// `compile_commands.json` is active, since `sourcekit-lsp` ignores `-Xclangd --compile-commands-dir`.
+pub fn select_server_for_compile_db(
+    lang: LanguageId,
+    available: &[LspAvailability],
+) -> Option<(LspServerKind, String)> {
+    if matches!(
+        lang,
+        LanguageId::ObjectiveC
+            | LanguageId::ObjectiveCpp
+            | LanguageId::Logos
+            | LanguageId::LogosCpp
+            | LanguageId::C
+            | LanguageId::Cpp
+    ) && let Some(found) = available
+        .iter()
+        .find(|a| a.kind == LspServerKind::Clangd && a.resolved_binary.is_some())
+        && let Some(bin) = found.resolved_binary.clone()
+    {
+        return Some((LspServerKind::Clangd, bin));
+    }
+    select_server_for_language(lang, available)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +382,32 @@ mod tests {
         }];
         assert_eq!(
             select_server_for_language(LanguageId::Cpp, &avail),
+            Some((LspServerKind::SourceKit, "sourcekit-lsp".to_owned()))
+        );
+    }
+
+    #[test]
+    fn prefers_clangd_for_objc_and_logos_when_compile_db_is_active() {
+        let avail = vec![
+            LspAvailability {
+                kind: LspServerKind::SourceKit,
+                resolved_binary: Some("sourcekit-lsp".to_owned()),
+            },
+            LspAvailability {
+                kind: LspServerKind::Clangd,
+                resolved_binary: Some("clangd".to_owned()),
+            },
+        ];
+        assert_eq!(
+            select_server_for_compile_db(LanguageId::ObjectiveC, &avail),
+            Some((LspServerKind::Clangd, "clangd".to_owned()))
+        );
+        assert_eq!(
+            select_server_for_compile_db(LanguageId::Logos, &avail),
+            Some((LspServerKind::Clangd, "clangd".to_owned()))
+        );
+        assert_eq!(
+            select_server_for_compile_db(LanguageId::Swift, &avail),
             Some((LspServerKind::SourceKit, "sourcekit-lsp".to_owned()))
         );
     }

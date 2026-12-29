@@ -161,6 +161,7 @@ impl VmLifecycleState {
 pub struct RemoteExecOutput {
     pub exit_code: i32,
     pub stdout_tail: String,
+    pub stderr_tail: String,
 }
 
 #[async_trait]

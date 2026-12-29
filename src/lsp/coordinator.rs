@@ -12,9 +12,11 @@ use crate::editor::logos::LogosSourceMap;
 use crate::editor::syntax::LanguageId;
 use crate::lsp::builtin;
 use crate::lsp::client::{LspClient, LspNotification, LspStatus, StdioLspClient};
+use crate::lsp::compile_db::{self, CompileDbResolution};
 use crate::lsp::diagnostics::DiagnosticStore;
 use crate::lsp::registry::{
-    LspAvailability, LspServerKind, probe_all_servers, select_server_for_language,
+    LspAvailability, LspServerKind, probe_all_servers, select_server_for_compile_db,
+    select_server_for_language,
 };
 use crate::platform::environment::BuildEnvironment;
 use crate::runtime::coalescer::UiEvent;
@@ -113,6 +115,7 @@ pub struct LspCoordinatorConfig {
     pub workspace_root: HostPath,
     pub env: Arc<dyn BuildEnvironment>,
     pub legacy_sourcekit_binary: Option<String>,
+    pub theos_path: Option<String>,
     pub enabled: bool,
     pub overrides: BTreeMap<String, String>,
     pub ui_tx: flume::Sender<UiEvent>,
@@ -140,12 +143,14 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
         workspace_root,
         env,
         legacy_sourcekit_binary,
+        theos_path,
         mut enabled,
         mut overrides,
         ui_tx,
         cancel,
     } = cfg;
     let (notif_tx, notif_rx) = flume::bounded::<ServerNotif>(512);
+    let mut compile_db_dir = resolve_compile_db_dir(&workspace_root, theos_path.as_deref(), env.is_wsl()).await;
     let mut available: Vec<LspAvailability> =
         probe_all_servers(env.as_ref(), &overrides, legacy_sourcekit_binary.as_deref(), cancel.clone())
             .await;
@@ -277,8 +282,14 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
                         if !enabled {
                             continue;
                         }
-                        let Some((kind, binary)) = select_server_for_language(language, &available) else {
+                        let Some((kind, binary)) =
+                            pick_server(language, &available, compile_db_dir.as_ref())
+                        else {
                             // Fall back to the zero-dependency built-in LSP engine.
+                            let _ = ui_tx.send_async(UiEvent::LspDocumentServerChanged {
+                                path: path.clone(),
+                                server_id: Some(builtin::BUILTIN_SERVER_ID),
+                            }).await;
                             let _ = ui_tx.send_async(UiEvent::LspServerStatusChanged {
                                 server_id: builtin::BUILTIN_SERVER_ID,
                                 status: LspStatus::Ready,
@@ -295,9 +306,14 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
                             continue;
                         };
                         doc_server.insert(path.clone(), kind);
+                        let _ = ui_tx.send_async(UiEvent::LspDocumentServerChanged {
+                            path: path.clone(),
+                            server_id: Some(kind.spec().id),
+                        }).await;
                         let start_ctx = ServerStartCtx {
                             env: &env,
                             workspace_root: &workspace_root,
+                            compile_db_dir: compile_db_dir.as_ref(),
                             notif_tx: &notif_tx,
                             ui_tx: &ui_tx,
                             cancel: &cancel,
@@ -358,6 +374,12 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
                         {
                             let _ = slot.client.did_close(&path).await;
                         }
+                        let _ = ui_tx
+                            .send_async(UiEvent::LspDocumentServerChanged {
+                                path: path.clone(),
+                                server_id: None,
+                            })
+                            .await;
                         let _ = ui_tx
                             .send_async(UiEvent::LspDiagnosticsUpdated {
                                 path,
@@ -442,6 +464,8 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
                         overrides = next_ov;
                         shutdown_all(&mut servers, &ui_tx).await;
                         doc_server.clear();
+                        compile_db_dir =
+                            resolve_compile_db_dir(&workspace_root, theos_path.as_deref(), env.is_wsl()).await;
                         available = probe_all_servers(
                             env.as_ref(),
                             &overrides,
@@ -451,11 +475,18 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
                         let _ = ui_tx.send_async(UiEvent::LspServersProbed(available.clone())).await;
                         if enabled {
                             for (path, snap) in &open_docs {
-                                if let Some((kind, binary)) = select_server_for_language(snap.language, &available) {
+                                if let Some((kind, binary)) =
+                                    pick_server(snap.language, &available, compile_db_dir.as_ref())
+                                {
                                     doc_server.insert(path.clone(), kind);
+                                    let _ = ui_tx.send_async(UiEvent::LspDocumentServerChanged {
+                                        path: path.clone(),
+                                        server_id: Some(kind.spec().id),
+                                    }).await;
                                     let start_ctx = ServerStartCtx {
                                         env: &env,
                                         workspace_root: &workspace_root,
+                                        compile_db_dir: compile_db_dir.as_ref(),
                                         notif_tx: &notif_tx,
                                         ui_tx: &ui_tx,
                                         cancel: &cancel,
@@ -469,6 +500,11 @@ async fn run_coordinator(cfg: LspCoordinatorConfig, cmd_rx: flume::Receiver<LspC
                                             snap.text.clone(),
                                         ).await;
                                     }
+                                } else {
+                                    let _ = ui_tx.send_async(UiEvent::LspDocumentServerChanged {
+                                        path: path.clone(),
+                                        server_id: Some(builtin::BUILTIN_SERVER_ID),
+                                    }).await;
                                 }
                             }
                         }
@@ -498,9 +534,66 @@ fn forward_notifications(
     });
 }
 
+fn pick_server(
+    lang: LanguageId,
+    available: &[LspAvailability],
+    compile_db_dir: Option<&HostPath>,
+) -> Option<(LspServerKind, String)> {
+    if compile_db_dir.is_some() {
+        select_server_for_compile_db(lang, available)
+    } else {
+        select_server_for_language(lang, available)
+    }
+}
+
+async fn resolve_compile_db_dir(
+    workspace_root: &HostPath,
+    theos_path: Option<&str>,
+    is_wsl: bool,
+) -> Option<HostPath> {
+    if is_wsl {
+        return None;
+    }
+    let root = workspace_root.clone();
+    let theos = theos_path.map(str::to_owned);
+    let resolution = tokio::task::spawn_blocking(move || {
+        compile_db::prepare_compile_db(&root, theos.as_deref())
+    })
+    .await
+    .ok()
+    .flatten()?;
+    match &resolution {
+        CompileDbResolution::Synthesized {
+            dir,
+            sdk_path,
+            target,
+            entry_count,
+        } => {
+            tracing::info!(
+                db_dir = %dir.to_lossy_string(),
+                sdk = %sdk_path.to_lossy_string(),
+                %target,
+                entries = entry_count,
+                "synthesized compile_commands.json for iOS C-family LSP"
+            );
+        }
+        CompileDbResolution::Existing { dir } => {
+            tracing::info!(
+                db_dir = %dir.to_lossy_string(),
+                "using existing workspace compile_commands.json"
+            );
+        }
+        CompileDbResolution::UserClangdConfig => {
+            tracing::info!("detected workspace .clangd; leaving clangd flags untouched");
+        }
+    }
+    resolution.clangd_dir().cloned()
+}
+
 struct ServerStartCtx<'a> {
     env: &'a Arc<dyn BuildEnvironment>,
     workspace_root: &'a HostPath,
+    compile_db_dir: Option<&'a HostPath>,
     notif_tx: &'a flume::Sender<ServerNotif>,
     ui_tx: &'a flume::Sender<UiEvent>,
     cancel: &'a CancellationToken,
@@ -513,11 +606,16 @@ async fn ensure_server_started<'a>(
     ctx: &ServerStartCtx<'_>,
 ) -> Option<&'a mut ServerSlot> {
     if let std::collections::hash_map::Entry::Vacant(entry) = servers.entry(kind) {
-        let args: Vec<String> = kind
+        let mut args: Vec<String> = kind
             .args_for_binary(&binary)
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
+        if kind == LspServerKind::Clangd
+            && let Some(db_dir) = ctx.compile_db_dir
+        {
+            args.push(format!("--compile-commands-dir={}", db_dir.to_lossy_string()));
+        }
         let client = Arc::new(StdioLspClient::new_with_spec(
             Arc::clone(ctx.env),
             kind.spec().id,

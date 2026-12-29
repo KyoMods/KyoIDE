@@ -127,4 +127,18 @@ mod tests {
         assert_eq!(loaded.default_profile, BuildProfile::Theos);
         assert!(!store.config_dir().join("config.toml.tmp").as_path().exists());
     }
+
+    #[test]
+    fn loads_minimal_project_config_with_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let proj_dir = HostPath(dir.path().to_path_buf());
+        let kyo_dir = dir.path().join(".kyoide");
+        fs::create_dir_all(&kyo_dir).expect("mkdir");
+        fs::write(kyo_dir.join("project.toml"), "active_profile = \"Theos\"\n").expect("write");
+
+        let store = ConfigStore::from_dir(proj_dir.clone());
+        let cfg = store.load_project(&proj_dir).expect("load minimal project.toml");
+        assert_eq!(cfg.active_profile, BuildProfile::Theos);
+        assert!(cfg.extra_build_args.is_empty());
+    }
 }

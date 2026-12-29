@@ -1067,8 +1067,9 @@ impl EditorView {
                         });
                     if let Some(ch_str) = text_opt {
                         trigger_completion = ch_str == "." || ch_str == ":";
-                        if auto_close_pairs && ch_str.chars().count() == 1 && sel.is_empty() {
-                            let c = ch_str.chars().next().expect("single char");
+                        if auto_close_pairs && ch_str.chars().count() == 1 && sel.is_empty()
+                            && let Some(c) = ch_str.chars().next()
+                        {
                             // Skip over existing closing delimiter instead of doubling it.
                             let next = CursorSet::next_grapheme(&doc.buffer, pos);
                             let next_ch = (next > pos)
@@ -1199,7 +1200,7 @@ impl Render for EditorView {
             .unwrap_or_else(|| doc_path.to_lossy_string());
         let lsp_badge = self.active_lsp_label.clone().map(|srv| {
             let dot_color = match self.active_lsp_status {
-                LspStatus::Ready => gpui::rgb(0x98C379),
+                LspStatus::Ready => theme.success,
                 LspStatus::Starting => theme.caution,
                 LspStatus::Crashed { .. } => theme.danger,
                 _ => theme.text_muted,
@@ -1671,7 +1672,7 @@ impl Render for EditorView {
                                 let danger: Hsla = theme.danger.into();
                                 let caution: Hsla = theme.caution.into();
                                 let info: Hsla = syntax_pal.info.into();
-                                let muted: Hsla = theme.text_muted.into();
+                                let _muted: Hsla = theme.text_muted.into();
 
                                 range
                                     .map(|line_idx| {
@@ -1694,18 +1695,28 @@ impl Render for EditorView {
                                         let gutter_dot =
                                             highest_severity_color(line_diags, danger, caution, info);
                                         let inline_diag = if inline_diagnostics {
-                                            line_diags.first().map(|d| {
-                                                let col = severity_color(
-                                                    d.severity, danger, caution, info,
-                                                );
-                                                let first_line = d
-                                                    .message
-                                                    .lines()
-                                                    .next()
-                                                    .unwrap_or("")
-                                                    .trim();
-                                                (first_line.to_owned(), col)
-                                            })
+                                            line_diags
+                                                .iter()
+                                                .find(|d| {
+                                                    !crate::lsp::diagnostics::is_meta_fatal_diagnostic(d)
+                                                })
+                                                .or_else(|| {
+                                                    (doc.diagnostics.len() <= 1)
+                                                        .then(|| line_diags.first())
+                                                        .flatten()
+                                                })
+                                                .map(|d| {
+                                                    let col = severity_color(
+                                                        d.severity, danger, caution, info,
+                                                    );
+                                                    let first_line = d
+                                                        .message
+                                                        .lines()
+                                                        .next()
+                                                        .unwrap_or("")
+                                                        .trim();
+                                                    (first_line.to_owned(), col)
+                                                })
                                         } else {
                                             None
                                         };
@@ -2048,9 +2059,9 @@ impl Render for EditorView {
                                                                 (font_size - 1.5).max(10.0),
                                                             ))
                                                             .text_color(if is_active {
-                                                                theme.text_primary.into()
+                                                                theme.active_line_number.into()
                                                             } else {
-                                                                muted
+                                                                Hsla::from(theme.line_number)
                                                             })
                                                             .child(format!("{}", line_idx + 1)),
                                                     ),

@@ -22,6 +22,8 @@ pub enum TabBarEvent {
     Close(DocumentId),
 }
 
+/// Zed-style tab bar: active tab merges seamlessly into the editor canvas
+/// (no bottom divider beneath it), framed by crisp hairline side borders and a 1.5px top accent.
 pub struct TabBarView {
     pub tabs: Vec<TabItem>,
     pub active: Option<DocumentId>,
@@ -64,9 +66,10 @@ impl Render for TabBarView {
                 .relative()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
-                .h(px(34.0))
-                .px(px(12.0))
+                .gap(px(7.0))
+                .h(px(32.0))
+                .px(px(11.0))
+                .flex_shrink_0()
                 .bg(if is_active {
                     theme.bg_canvas
                 } else {
@@ -74,12 +77,14 @@ impl Render for TabBarView {
                 })
                 .border_r_1()
                 .border_color(theme.border_hairline)
-                .hover(move |s| s.bg(hover))
+                .when(!is_active, |el| {
+                    el.border_b_1().border_color(theme.border_hairline)
+                })
+                .when(!is_active, |el| el.hover(move |s| s.bg(hover)))
                 .cursor_pointer()
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(TabBarEvent::Select(doc_id));
                 }))
-                // Top accent line matching Zed's active tab indicator without clobbering right border color.
                 .when(is_active, |el| {
                     el.child(
                         div()
@@ -91,7 +96,7 @@ impl Render for TabBarView {
                             .bg(theme.accent),
                     )
                 })
-                .child(div().size(px(6.0)).rounded_full().bg(rgb(tab.tint_rgb)))
+                .child(div().size(px(6.5)).rounded_full().bg(rgb(tab.tint_rgb)))
                 .child(
                     div()
                         .font(fonts.ui(if is_active {
@@ -108,7 +113,7 @@ impl Render for TabBarView {
                         .child(tab.title.clone()),
                 )
                 .when(tab.dirty, |el| {
-                    el.child(div().size(px(5.0)).rounded_full().bg(theme.accent))
+                    el.child(div().size(px(5.5)).rounded_full().bg(theme.accent))
                 })
                 .child(
                     div()
@@ -118,25 +123,39 @@ impl Render for TabBarView {
                         .justify_center()
                         .size(px(16.0))
                         .rounded(px(3.0))
-                        .hover(move |s| s.bg(theme.bg_selected))
+                        .hover(move |s| s.bg(theme.bg_hover))
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
                             cx.emit(TabBarEvent::Close(close_id));
                         }))
-                        .child(icon(Icon::Close, 10.0, theme.text_muted)),
+                        .child(icon(
+                            Icon::Close,
+                            10.0,
+                            if is_active {
+                                theme.text_secondary
+                            } else {
+                                theme.text_muted
+                            },
+                        )),
                 )
         });
 
         div()
             .flex()
-            .items_center()
-            .h(px(34.0))
+            .items_stretch()
+            .h(px(32.0))
             .w_full()
             .flex_shrink_0()
             .bg(theme.bg_sidebar)
-            .border_b_1()
-            .border_color(theme.border_hairline)
             .overflow_hidden()
             .children(items)
+            // Seamless trailing bar carrying the bottom hairline border across empty width.
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .border_b_1()
+                    .border_color(theme.border_hairline),
+            )
     }
 }

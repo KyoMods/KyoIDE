@@ -233,10 +233,10 @@ impl Render for TextInput {
             state.fonts.ui(FontWeight::NORMAL)
         };
         let focused = self.focus_handle.is_focused(window);
-        let border = if focused {
-            theme.focus_ring().into()
+        let border: gpui::Hsla = if focused {
+            theme.border_focused.into()
         } else {
-            gpui::Hsla::transparent_black()
+            theme.border_hairline.into()
         };
 
         let display_value = if self.masked {

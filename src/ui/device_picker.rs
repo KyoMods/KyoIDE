@@ -85,6 +85,7 @@ impl Render for DevicePickerView {
             theme.text_muted
         };
 
+        let _ = glyph_color;
         div()
             .relative()
             .child(
@@ -111,7 +112,18 @@ impl Render for DevicePickerView {
                         this.open = !this.open;
                         cx.notify();
                     }))
-                    .child(icon(Icon::Smartphone, 13.0, glyph_color))
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(if self.selected_device().is_some() {
+                                theme.success
+                            } else if self.mux_error.is_some() {
+                                theme.caution
+                            } else {
+                                theme.text_muted
+                            }),
+                    )
                     .child(label)
                     .child(icon(Icon::AltArrowDown, 11.0, theme.text_muted)),
             )
@@ -152,8 +164,8 @@ impl Render for DevicePickerView {
                                 .gap(px(10.0))
                                 .mx(px(4.0))
                                 .px(px(8.0))
-                                .h(px(40.0))
-                                .rounded(theme.radius_sm())
+                                .h(px(36.0))
+                                .rounded(px(4.0))
                                 .bg(bg)
                                 .hover(move |s| s.bg(hover))
                                 .cursor_pointer()
@@ -226,7 +238,7 @@ impl Render for DevicePickerView {
                         .bg(theme.bg_overlay)
                         .border_1()
                         .border_color(theme.border_strong)
-                        .rounded(px(10.0))
+                        .rounded(px(8.0))
                         .shadow(theme.shadow_overlay())
                         .py(px(4.0))
                         .children(rows)

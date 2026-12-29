@@ -123,6 +123,7 @@ impl Default for AppConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProjectConfig {
+    #[serde(default)]
     pub active_profile: BuildProfile,
     pub selected_cert_id: Option<CertId>,
     pub selected_profile_id: Option<ProfileId>,
@@ -132,5 +133,6 @@ pub struct ProjectConfig {
     pub bazel_remote_in_vm: bool,
     #[serde(default)]
     pub bazel_target: Option<String>,
+    #[serde(default)]
     pub extra_build_args: Vec<String>,
 }

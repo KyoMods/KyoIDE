@@ -1,16 +1,19 @@
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
+    AppContext, Context, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement, IntoElement,
     ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::app::app_state::AppState;
 use crate::ui::diagnostics_view::DiagnosticsView;
+use crate::ui::icon::{Icon, icon};
 use crate::ui::log_console::LogConsoleView;
 use crate::ui::ssh_console::SshConsoleView;
 
 #[derive(Debug, Clone)]
 pub enum BottomPanelEvent {
     TabSelected(BottomTab),
+    CloseRequested,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,10 +50,10 @@ impl BottomPanelView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             active_tab: BottomTab::BuildLog,
-            syslog_console: cx.new(|_| LogConsoleView::new("syslog-list")),
-            build_console: cx.new(|_| LogConsoleView::new("build-list")),
+            syslog_console: cx.new(|cx| LogConsoleView::new("syslog-list", cx)),
+            build_console: cx.new(|cx| LogConsoleView::new("build-list", cx)),
             diagnostics: cx.new(|_| DiagnosticsView::new()),
-            vm_console: cx.new(|_| LogConsoleView::new("vm-list")),
+            vm_console: cx.new(|cx| LogConsoleView::new("vm-list", cx)),
             ssh_console: cx.new(SshConsoleView::new),
         }
     }
@@ -71,21 +74,19 @@ impl Render for BottomPanelView {
             let state = cx.global::<AppState>();
             (state.theme, state.fonts.clone())
         };
+        let hover: Hsla = theme.bg_hover.into();
         let diag_count = self.diagnostics.read(cx).items.len();
 
         let tabs = BottomTab::ALL.into_iter().map(|(tab, label)| {
             let active = self.active_tab == tab;
-            let text = if tab == BottomTab::Problems && diag_count > 0 {
-                format!("{label} ({diag_count})")
-            } else {
-                label.to_owned()
-            };
             div()
                 .id(("bottom-tab", tab as usize))
-                .px(px(12.0))
+                .relative()
+                .px(px(11.0))
                 .h(px(30.0))
                 .flex()
                 .items_center()
+                .gap(px(6.0))
                 .font(fonts.ui(if active {
                     FontWeight::MEDIUM
                 } else {
@@ -97,20 +98,47 @@ impl Render for BottomPanelView {
                 } else {
                     theme.text_muted
                 })
-                .border_b_2()
-                .border_color(if active {
-                    theme.accent.into()
+                .bg(if active {
+                    theme.bg_canvas
                 } else {
-                    gpui::Hsla::transparent_black()
+                    theme.bg_sidebar
                 })
-                .hover(|s| s.text_color(theme.text_primary))
+                .border_r_1()
+                .border_color(theme.border_hairline)
+                .when(!active, |el| {
+                    el.hover(|s| s.text_color(theme.text_primary).bg(hover))
+                })
+                .when(active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(1.5))
+                            .bg(theme.accent),
+                    )
+                })
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.active_tab = tab;
                     cx.emit(BottomPanelEvent::TabSelected(tab));
                     cx.notify();
                 }))
-                .child(text)
+                .child(label)
+                .when(tab == BottomTab::Problems && diag_count > 0, |el| {
+                    el.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(theme.bg_badge)
+                            .font(fonts.tabular(FontWeight::MEDIUM))
+                            .text_size(px(10.0))
+                            .text_color(theme.caution)
+                            .child(format!("{diag_count}")),
+                    )
+                })
         });
 
         let content = match self.active_tab {
@@ -121,25 +149,74 @@ impl Render for BottomPanelView {
             BottomTab::VmSsh => self.ssh_console.clone().into_any_element(),
         };
 
+        let can_clear = self.active_console().is_some()
+            || matches!(self.active_tab, BottomTab::VmSsh | BottomTab::Problems);
+
         div()
             .flex()
             .flex_col()
             .h(px(if self.active_tab == BottomTab::VmSsh {
                 308.0
             } else {
-                252.0
+                248.0
             }))
             .bg(theme.bg_sidebar)
             .border_t_1()
-            .border_color(theme.border_hairline)
+            .border_color(theme.border_strong)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .px(px(4.0))
+                    .justify_between()
+                    .h(px(30.0))
                     .border_b_1()
                     .border_color(theme.border_hairline)
-                    .children(tabs),
+                    .child(div().flex().items_center().children(tabs))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .pr(px(6.0))
+                            .when(can_clear, |el| {
+                                el.child(
+                                    div()
+                                        .id("bottom-panel-clear")
+                                        .size(px(22.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.0))
+                                        .hover(move |s| s.bg(hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(c) = this.active_console() {
+                                                c.update(cx, |log, cx| log.clear(cx));
+                                            } else if this.active_tab == BottomTab::VmSsh {
+                                                this.ssh_console.update(cx, |sc, cx| sc.clear(cx));
+                                            } else {
+                                                this.diagnostics.update(cx, |d, cx| d.clear(cx));
+                                            }
+                                        }))
+                                        .child(icon(Icon::Trash, 12.0, theme.text_muted)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("bottom-panel-close")
+                                    .size(px(22.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.0))
+                                    .hover(move |s| s.bg(hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(BottomPanelEvent::CloseRequested);
+                                    }))
+                                    .child(icon(Icon::Close, 12.0, theme.text_muted)),
+                            ),
+                    ),
             )
             .child(div().flex_1().overflow_hidden().child(content))
     }

@@ -67,6 +67,25 @@ impl TheosBackend {
         best.map(|(_, p)| p)
     }
 
+    fn has_local_theos(root: &Path) -> bool {
+        root.join(".theos/makefiles/common.mk").exists()
+    }
+
+    fn parse_relative_data_dir(root: &Path) -> Option<String> {
+        let raw = fs::read_to_string(root.join("Makefile")).ok()?;
+        raw.lines().find_map(|line| {
+            let trimmed = line.trim();
+            let rest = trimmed.strip_prefix("_THEOS_RELATIVE_DATA_DIR")?;
+            let val = rest
+                .trim_start()
+                .strip_prefix(":=")
+                .or_else(|| rest.trim_start().strip_prefix('?').and_then(|s| s.strip_prefix('=')))
+                .or_else(|| rest.trim_start().strip_prefix('='))?
+                .trim();
+            (!val.is_empty()).then(|| val.to_owned())
+        })
+    }
+
     fn next_seq(&self) -> u64 {
         self.seq.fetch_add(1, Ordering::Relaxed)
     }
@@ -84,7 +103,8 @@ impl BuildBackend for TheosBackend {
 
     async fn check_ready(&self, ctx: &BuildContext<'_>, req: &BuildRequest) -> KyoResult<()> {
         let caps = ctx.env.probe_capabilities(ctx.cancel.clone()).await?;
-        if !caps.has_theos && self.theos_path.is_none() {
+        let local_theos = Self::has_local_theos(req.manifest.root.as_path());
+        if !caps.has_theos && self.theos_path.is_none() && !local_theos {
             return Err(KyoError::Build {
                 code: "THEOS_NOT_FOUND",
                 message: "Theos toolchain not found. Set THEOS path in Settings.".to_owned(),
@@ -108,9 +128,13 @@ impl BuildBackend for TheosBackend {
         });
         let env_cwd = ctx.env.translator().host_to_env(&req.manifest.root)?;
         let mut spec = CommandSpec::new("make");
+        let env_cwd_str = env_cwd.as_str().to_owned();
         spec.cwd = Some(env_cwd);
         if let Some(theos) = &self.theos_path {
             spec.env.insert("THEOS".to_owned(), theos.clone());
+        } else if Self::has_local_theos(req.manifest.root.as_path()) {
+            spec.env
+                .insert("THEOS".to_owned(), format!("{env_cwd_str}/.theos"));
         }
 
         match &mode {
@@ -193,15 +217,20 @@ impl BuildBackend for TheosBackend {
                 })
             }
             inject_plan @ TheosDeployMode::JailedSideloadInject { .. } => {
-                let dylib = Self::find_newest_by_ext(
-                    &req.manifest.root.as_path().join(".theos").join("obj"),
-                    "dylib",
-                )
-                .ok_or_else(|| KyoError::Build {
-                    code: "THEOS_NO_DYLIB",
-                    message: "No .dylib artifact found under ./.theos/obj/".to_owned(),
-                    exit_code: Some(0),
-                })?;
+                let root = req.manifest.root.as_path();
+                let mut search_dirs = Vec::with_capacity(2);
+                if let Some(rel) = Self::parse_relative_data_dir(root) {
+                    search_dirs.push(root.join(rel).join("obj"));
+                }
+                search_dirs.push(root.join(".theos").join("obj"));
+                let dylib = search_dirs
+                    .iter()
+                    .find_map(|dir| Self::find_newest_by_ext(dir, "dylib"))
+                    .ok_or_else(|| KyoError::Build {
+                        code: "THEOS_NO_DYLIB",
+                        message: "No .dylib artifact found under Theos obj/ directory.".to_owned(),
+                        exit_code: Some(0),
+                    })?;
                 Ok(BuildArtifact::Dylib {
                     path: dylib,
                     inject_plan,

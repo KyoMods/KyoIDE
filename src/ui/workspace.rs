@@ -5,9 +5,10 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, Styled,
-    Subscription, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowHandle, WindowOptions, div, px, size,
+    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render,
+    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowOptions,
+    div, px, size,
 };
 
 use crate::app::actions::{
@@ -34,6 +35,9 @@ use crate::project::generator::{
     NewProjectSpec, ProjectTemplate, create_project, detect_project_kind, project_profile,
 };
 use crate::project::watcher::spawn_file_watcher;
+use crate::runtime::build_log_file::{
+    global_build_log_path, project_build_log_path, run_build_log_tailer,
+};
 use crate::runtime::cancellation::TaskSlot;
 use crate::runtime::coalescer::{DEFAULT_BATCH_INTERVAL, UiEvent, run_log_batcher};
 use crate::signing::engine::PatchOptions;
@@ -43,7 +47,9 @@ use crate::types::{
 };
 use crate::ui::bottom_panel::{BottomPanelEvent, BottomPanelView, BottomTab};
 use crate::ui::command_palette::{CommandPaletteEvent, CommandPaletteView};
-use crate::ui::components::SectionLabel;
+use crate::ui::components::{Keycap, SectionLabel};
+use crate::ui::icon::{Icon, icon};
+use crate::ui::log_console::LogConsoleEvent;
 use crate::ui::device_picker::{DevicePickerEvent, DevicePickerView};
 use crate::ui::diagnostics_view::DiagnosticsEvent;
 use crate::ui::new_project_modal::{NewProjectModal, NewProjectModalEvent};
@@ -51,7 +57,7 @@ use crate::ui::settings_modal::{SettingsModalEvent, SettingsModalView};
 use crate::ui::sidebar_tree::{SidebarTreeEvent, SidebarTreeView};
 use crate::ui::signing_modal::{SigningModalEvent, SigningModalView};
 use crate::ui::ssh_console::SshConsoleEvent;
-use crate::ui::status_bar::StatusBarView;
+use crate::ui::status_bar::{StatusBarEvent, StatusBarView};
 use crate::ui::tab_bar::{TabBarEvent, TabBarView, TabItem};
 use crate::ui::toast_host::ToastHost;
 use crate::ui::toolbar::{ToolbarEvent, ToolbarView};
@@ -101,11 +107,13 @@ pub struct WorkspaceView {
     watcher_cancel: Option<tokio_util::sync::CancellationToken>,
     lsp: Option<LspCoordinatorHandle>,
     lsp_diagnostics: HashMap<HostPath, Vec<UiDiagnostic>>,
+    lsp_doc_servers: HashMap<HostPath, &'static str>,
     lsp_availability: Vec<crate::lsp::registry::LspAvailability>,
     lsp_server_statuses: HashMap<&'static str, LspStatus>,
     bottom_panel_visible: bool,
     sidebar_visible: bool,
     welcome_syslog_open: bool,
+    build_log_watch_active: bool,
     active_profile: BuildProfile,
     bazel_remote_in_vm: bool,
     env_caps: EnvCapabilities,
@@ -246,6 +254,61 @@ impl WorkspaceView {
                     }
                 }
                 BottomPanelEvent::TabSelected(_) => {}
+                BottomPanelEvent::CloseRequested => {
+                    this.bottom_panel_visible = false;
+                    this.sync_status_bar_chrome(cx);
+                    cx.notify();
+                }
+            },
+        ));
+
+        let build_console_entity = bottom_panel.read(cx).build_console.clone();
+        subscriptions.push(cx.subscribe(
+            &build_console_entity,
+            |this, _, event: &LogConsoleEvent, cx| match event {
+                LogConsoleEvent::ToggleWatchFile => this.toggle_build_log_watch(cx),
+            },
+        ));
+
+        subscriptions.push(cx.subscribe(
+            &status_bar,
+            |this, _, event: &StatusBarEvent, cx| match event {
+                StatusBarEvent::ToggleSidebar => this.toggle_sidebar(cx),
+                StatusBarEvent::ToggleBottomPanel => {
+                    this.bottom_panel_visible = !this.bottom_panel_visible;
+                    if this.open_project.is_none() && this.bottom_panel_visible {
+                        this.welcome_syslog_open = true;
+                    }
+                    this.sync_status_bar_chrome(cx);
+                    cx.notify();
+                }
+                StatusBarEvent::OpenBuildLog => {
+                    this.bottom_panel_visible = true;
+                    if this.open_project.is_none() {
+                        this.welcome_syslog_open = true;
+                    }
+                    this.bottom_panel.update(cx, |bp, cx| {
+                        bp.active_tab = BottomTab::BuildLog;
+                        cx.notify();
+                    });
+                    this.sync_status_bar_chrome(cx);
+                    cx.notify();
+                }
+                StatusBarEvent::OpenProblems => {
+                    this.bottom_panel_visible = true;
+                    this.bottom_panel.update(cx, |bp, cx| {
+                        bp.active_tab = BottomTab::Problems;
+                        cx.notify();
+                    });
+                    this.sync_status_bar_chrome(cx);
+                    cx.notify();
+                }
+                StatusBarEvent::OpenLspSettings => {
+                    this.open_settings_modal(cx);
+                }
+                StatusBarEvent::ToggleSyslog => {
+                    this.toggle_syslog(cx);
+                }
             },
         ));
 
@@ -316,11 +379,13 @@ impl WorkspaceView {
             watcher_cancel: None,
             lsp: None,
             lsp_diagnostics: HashMap::new(),
+            lsp_doc_servers: HashMap::new(),
             lsp_availability: Vec::new(),
             lsp_server_statuses: HashMap::new(),
             bottom_panel_visible: true,
             sidebar_visible: true,
             welcome_syslog_open: false,
+            build_log_watch_active: false,
             active_profile: initial_profile,
             bazel_remote_in_vm: false,
             env_caps: EnvCapabilities::default(),
@@ -336,6 +401,7 @@ impl WorkspaceView {
             sb.active_profile = initial_profile;
             cx.notify();
         });
+        this.sync_build_log_watch_target(cx);
 
         this.start_ui_event_pump(cx);
         this.start_background_services(cx);
@@ -473,13 +539,15 @@ impl WorkspaceView {
             prev_lsp.shutdown();
         }
         self.lsp_diagnostics.clear();
+        self.lsp_doc_servers.clear();
         self.sync_lsp_problems_panel(cx);
-        let (build_env, cancels, lsp_binary, lsp_enabled, lsp_overrides) = {
+        let (build_env, cancels, lsp_binary, theos_path, lsp_enabled, lsp_overrides) = {
             let state = cx.global::<AppState>();
             (
                 Arc::clone(&state.build_env),
                 Arc::clone(&state.cancellations),
                 state.config.sourcekit_lsp_binary.clone(),
+                state.config.theos_path.clone(),
                 state.config.lsp_enabled,
                 state.config.lsp_overrides.clone(),
             )
@@ -491,6 +559,7 @@ impl WorkspaceView {
             workspace_root: path.clone(),
             env: build_env,
             legacy_sourcekit_binary: lsp_binary,
+            theos_path,
             enabled: lsp_enabled,
             overrides: lsp_overrides,
             ui_tx,
@@ -506,6 +575,9 @@ impl WorkspaceView {
         });
         self.status_bar.update(cx, |sb, cx| {
             sb.active_profile = profile;
+            sb.in_project = true;
+            sb.sidebar_visible = self.sidebar_visible;
+            sb.bottom_panel_visible = self.bottom_panel_visible;
             cx.notify();
         });
         self.bottom_panel.update(cx, |bp, cx| {
@@ -517,6 +589,10 @@ impl WorkspaceView {
                 );
             });
         });
+        self.sync_build_log_watch_target(cx);
+        if self.build_log_watch_active {
+            self.start_build_log_watch(cx);
+        }
         cx.notify();
     }
 
@@ -531,6 +607,7 @@ impl WorkspaceView {
             .cancellations
             .cancel_slot(&TaskSlot::LspServer);
         self.lsp_diagnostics.clear();
+        self.lsp_doc_servers.clear();
         self.sync_lsp_problems_panel(cx);
         self.status_bar.update(cx, |sb, cx| {
             sb.lsp_status = LspStatus::Stopped;
@@ -544,6 +621,8 @@ impl WorkspaceView {
         self.status_bar.update(cx, |sb, cx| {
             sb.cursor_pos = None;
             sb.active_language = None;
+            sb.in_project = false;
+            sb.problem_count = 0;
             cx.notify();
         });
         self.command_palette = None;
@@ -554,6 +633,10 @@ impl WorkspaceView {
             tb.active_project_kind = ProjectKind::Unknown;
             cx.notify();
         });
+        self.sync_build_log_watch_target(cx);
+        if self.build_log_watch_active {
+            self.start_build_log_watch(cx);
+        }
         cx.notify();
     }
 
@@ -1054,11 +1137,17 @@ impl WorkspaceView {
                     });
                 }
                 UiEvent::BuildLogBatch { entries, dropped } => {
-                    self.bottom_panel.update(cx, |bp, cx| {
+                    let progress_status = self.bottom_panel.update(cx, |bp, cx| {
                         bp.build_console.update(cx, |console, cx| {
                             console.push_batch(entries, dropped, cx);
-                        });
+                            console.progress().map(|p| p.short_status())
+                        })
                     });
+                    if let Some(status) = progress_status {
+                        self.set_build_status(Some(status), cx);
+                    } else if self.build_log_watch_active {
+                        self.set_build_status(Some("Watching log".to_owned()), cx);
+                    }
                 }
                 UiEvent::VmLogBatch { entries, dropped } => {
                     self.bottom_panel.update(cx, |bp, cx| {
@@ -1103,8 +1192,24 @@ impl WorkspaceView {
                     {
                         self.open_xcode_license_in_ssh(cx);
                     }
+                    let next_status = match &phase {
+                        BuildPhase::Idle
+                        | BuildPhase::Succeeded { .. }
+                        | BuildPhase::Failed { .. }
+                        | BuildPhase::Cancelled => None,
+                        _ => Some(phase.label()),
+                    };
+                    self.set_build_status(next_status, cx);
                     self.bottom_panel.update(cx, |bp, cx| {
                         bp.build_console.update(cx, |console, cx| {
+                            if matches!(
+                                phase,
+                                BuildPhase::Succeeded { .. }
+                                    | BuildPhase::Failed { .. }
+                                    | BuildPhase::Cancelled
+                            ) {
+                                console.clear_progress(cx);
+                            }
                             console.push_system(LogLevel::Info, phase.label(), cx);
                         });
                     });
@@ -1129,6 +1234,14 @@ impl WorkspaceView {
                             m.lsp_statuses = statuses;
                             cx.notify();
                         });
+                    }
+                    self.sync_active_lsp_indicator(cx);
+                }
+                UiEvent::LspDocumentServerChanged { path, server_id } => {
+                    if let Some(id) = server_id {
+                        self.lsp_doc_servers.insert(path, id);
+                    } else {
+                        self.lsp_doc_servers.remove(&path);
                     }
                     self.sync_active_lsp_indicator(cx);
                 }
@@ -1222,6 +1335,9 @@ impl WorkspaceView {
         });
         self.status_bar.update(cx, |sb, cx| {
             sb.active_profile = profile;
+            sb.in_project = true;
+            sb.sidebar_visible = self.sidebar_visible;
+            sb.bottom_panel_visible = self.bottom_panel_visible;
             cx.notify();
         });
         cx.notify();
@@ -1429,6 +1545,105 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn sync_status_bar_chrome(&mut self, cx: &mut Context<Self>) {
+        let in_project = self.open_project.is_some();
+        let sb_vis = self.sidebar_visible;
+        let bp_vis = self.bottom_panel_visible;
+        self.status_bar.update(cx, |sb, cx| {
+            sb.in_project = in_project;
+            sb.sidebar_visible = sb_vis;
+            sb.bottom_panel_visible = bp_vis;
+            cx.notify();
+        });
+    }
+
+    fn set_build_status(&mut self, status: Option<String>, cx: &mut Context<Self>) {
+        self.status_bar.update(cx, |sb, cx| {
+            if sb.build_status != status {
+                sb.build_status = status;
+                cx.notify();
+            }
+        });
+    }
+
+    fn preferred_build_log_path(&self) -> Option<(HostPath, String)> {
+        if let Some(global_log) = global_build_log_path() {
+            return Some((global_log, "build-latest.log".to_owned()));
+        }
+        self.open_project
+            .as_ref()
+            .map(|root| (project_build_log_path(root), "build.log".to_owned()))
+    }
+
+    fn sync_build_log_watch_target(&mut self, cx: &mut Context<Self>) {
+        let label = self.preferred_build_log_path().map(|(_, lbl)| lbl);
+        self.bottom_panel.update(cx, |bp, cx| {
+            bp.build_console.update(cx, |console, cx| {
+                console.set_watch_target(label, cx);
+            });
+        });
+    }
+
+    fn start_build_log_watch(&mut self, cx: &mut Context<Self>) {
+        let Some((path, label)) = self.preferred_build_log_path() else {
+            return;
+        };
+        let ui_tx = cx.global::<AppState>().ui_tx.clone();
+        let (_, cancel) = cx
+            .global::<AppState>()
+            .cancellations
+            .replace_slot(TaskSlot::BuildLogWatch);
+        self.build_log_watch_active = true;
+        self.bottom_panel_visible = true;
+        if self.open_project.is_none() {
+            self.welcome_syslog_open = true;
+        }
+        self.bottom_panel.update(cx, |bp, cx| {
+            bp.active_tab = BottomTab::BuildLog;
+            bp.build_console.update(cx, |console, cx| {
+                console.clear(cx);
+                console.set_watch_target(Some(label.clone()), cx);
+                console.set_watch_enabled(true, cx);
+                console.push_system(
+                    LogLevel::Info,
+                    format!("Watching {}", path.to_lossy_string()),
+                    cx,
+                );
+            });
+            cx.notify();
+        });
+        self.set_build_status(Some(format!("Watching {label}")), cx);
+        self.sync_status_bar_chrome(cx);
+        GlobalTokio::spawn_detached(cx, async move {
+            run_build_log_tailer(path, ui_tx, cancel).await;
+        });
+        cx.notify();
+    }
+
+    fn stop_build_log_watch(&mut self, cx: &mut Context<Self>) {
+        cx.global::<AppState>()
+            .cancellations
+            .cancel_slot(&TaskSlot::BuildLogWatch);
+        if self.build_log_watch_active {
+            self.build_log_watch_active = false;
+            self.bottom_panel.update(cx, |bp, cx| {
+                bp.build_console.update(cx, |console, cx| {
+                    console.set_watch_enabled(false, cx);
+                });
+            });
+            self.set_build_status(None, cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_build_log_watch(&mut self, cx: &mut Context<Self>) {
+        if self.build_log_watch_active {
+            self.stop_build_log_watch(cx);
+        } else {
+            self.start_build_log_watch(cx);
+        }
+    }
+
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_visible = !self.sidebar_visible;
         let visible = self.sidebar_visible;
@@ -1436,6 +1651,7 @@ impl WorkspaceView {
             tb.sidebar_visible = visible;
             cx.notify();
         });
+        self.sync_status_bar_chrome(cx);
         cx.notify();
     }
 
@@ -3417,6 +3633,7 @@ impl WorkspaceView {
             jailbreak_ssh: None,
         };
 
+        self.stop_build_log_watch(cx);
         self.bottom_panel_visible = true;
         self.bottom_panel.update(cx, |bp, cx| {
             bp.active_tab = BottomTab::BuildLog;
@@ -3664,14 +3881,36 @@ impl WorkspaceView {
     }
 
     fn sync_active_lsp_indicator(&mut self, cx: &mut Context<Self>) {
-        let active_lang = self
+        let active_doc = self
             .active_doc
             .and_then(|id| self.documents.iter().find(|d| d.read(cx).id == id))
-            .map(|d| d.read(cx).language);
+            .map(|d| {
+                let doc = d.read(cx);
+                (doc.path.clone(), doc.language)
+            });
         let lsp_enabled = cx.global::<AppState>().config.lsp_enabled;
-        let (srv_label, status) = match active_lang {
-            Some(lang) if lsp_enabled => {
-                if let Some((kind, _)) =
+        let (srv_label, status) = match active_doc {
+            Some((doc_path, lang)) if lsp_enabled => {
+                if let Some(&assigned_id) = self.lsp_doc_servers.get(&doc_path) {
+                    if assigned_id == crate::lsp::builtin::BUILTIN_SERVER_ID {
+                        let st = self
+                            .lsp_server_statuses
+                            .get(assigned_id)
+                            .copied()
+                            .unwrap_or(LspStatus::Ready);
+                        (Some("kyo-builtin-lsp".to_owned()), st)
+                    } else if let Some(kind) = crate::lsp::registry::LspServerKind::from_id(assigned_id) {
+                        let spec = kind.spec();
+                        let st = self
+                            .lsp_server_statuses
+                            .get(spec.id)
+                            .copied()
+                            .unwrap_or(LspStatus::Stopped);
+                        (Some(spec.display_name.to_owned()), st)
+                    } else {
+                        (Some(assigned_id.to_owned()), LspStatus::Stopped)
+                    }
+                } else if let Some((kind, _)) =
                     crate::lsp::registry::select_server_for_language(lang, &self.lsp_availability)
                 {
                     let spec = kind.spec();
@@ -3707,15 +3946,26 @@ impl WorkspaceView {
     fn sync_lsp_problems_panel(&mut self, cx: &mut Context<Self>) {
         let mut flat = Vec::new();
         for (path, items) in &self.lsp_diagnostics {
+            let has_real_diag = items
+                .iter()
+                .any(|d| !d.suppressed_by_logos && !crate::lsp::diagnostics::is_meta_fatal_diagnostic(d));
             for diag in items {
                 if diag.suppressed_by_logos {
+                    continue;
+                }
+                if has_real_diag && crate::lsp::diagnostics::is_meta_fatal_diagnostic(diag) {
                     continue;
                 }
                 flat.push(ui_to_compiler_diagnostic(path, diag));
             }
         }
+        let problem_count = flat.len();
         self.bottom_panel.update(cx, |bp, cx| {
             bp.diagnostics.update(cx, |d, cx| d.set_lsp_items(flat, cx));
+        });
+        self.status_bar.update(cx, |sb, cx| {
+            sb.problem_count = problem_count;
+            cx.notify();
         });
     }
 
@@ -3737,17 +3987,33 @@ impl WorkspaceView {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(24.0))
+            .h(px(22.0))
             .font(fonts.ui(FontWeight::NORMAL))
-            .text_size(px(12.0))
+            .text_size(px(11.5))
             .child(
                 div()
-                    .text_color(if available {
-                        theme.text_secondary
-                    } else {
-                        theme.text_muted
-                    })
-                    .child(label),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .size(px(5.5))
+                            .rounded_full()
+                            .bg(if available {
+                                theme.success
+                            } else {
+                                theme.text_muted
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_color(if available {
+                                theme.text_secondary
+                            } else {
+                                theme.text_muted
+                            })
+                            .child(label),
+                    ),
             )
             .child(
                 div()
@@ -3814,18 +4080,42 @@ impl Render for WorkspaceView {
                                     .gap(px(6.0))
                                     .child(
                                         div()
-                                            .px(px(8.0))
+                                            .px(px(6.0))
+                                            .h(px(26.0))
                                             .flex()
                                             .items_center()
-                                            .child(SectionLabel::new("Project")),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(8.0))
-                                            .font(fonts.ui(FontWeight::MEDIUM))
-                                            .text_size(px(13.0))
-                                            .text_color(theme.text_primary)
-                                            .child(proj_name.clone()),
+                                            .justify_between()
+                                            .border_b_1()
+                                            .border_color(theme.border_hairline)
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font(fonts.ui(FontWeight::SEMIBOLD))
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.text_primary)
+                                                    .child(proj_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sidebar-refresh-btn")
+                                                    .size(px(22.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(4.0))
+                                                    .hover(move |s| s.bg(theme.bg_hover))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.sidebar_tree
+                                                            .update(cx, |st, cx| st.refresh(cx));
+                                                    }))
+                                                    .child(icon(
+                                                        Icon::Refresh,
+                                                        12.0,
+                                                        theme.text_muted,
+                                                    )),
+                                            ),
                                     )
                                     .child(self.sidebar_tree.clone()),
                             )
@@ -3900,27 +4190,65 @@ impl Render for WorkspaceView {
                                 .child(editor.clone())
                                 .into_any_element()
                         } else {
+                            let hint_row = |label: &'static str, keys: &'static str| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .w(px(240.0))
+                                    .h(px(26.0))
+                                    .child(
+                                        div()
+                                            .font(fonts.ui(FontWeight::NORMAL))
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_muted)
+                                            .child(label),
+                                    )
+                                    .child(Keycap::new(keys))
+                            };
                             div()
                                 .flex_1()
                                 .flex()
                                 .flex_col()
                                 .items_center()
                                 .justify_center()
-                                .gap(px(6.0))
+                                .gap(px(16.0))
                                 .bg(theme.bg_canvas)
                                 .child(
                                     div()
-                                        .font(fonts.ui(FontWeight::MEDIUM))
-                                        .text_size(px(14.0))
-                                        .text_color(theme.text_primary)
-                                        .child(proj_name),
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .size(px(40.0))
+                                                .rounded(px(9.0))
+                                                .overflow_hidden()
+                                                .opacity(0.85)
+                                                .child(
+                                                    gpui::img(crate::assets::APP_ICON_RESOURCE)
+                                                        .size_full(),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .font(fonts.ui(FontWeight::MEDIUM))
+                                                .text_size(px(14.5))
+                                                .text_color(theme.text_primary)
+                                                .child(proj_name),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .font(fonts.mono(FontWeight::NORMAL))
-                                        .text_size(px(11.5))
-                                        .text_color(theme.text_muted)
-                                        .child("Select a file or press Ctrl+P"),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(hint_row("Open file", "Ctrl+P"))
+                                        .child(hint_row("Toggle sidebar", "Ctrl+B"))
+                                        .child(hint_row("Toggle panel", "Ctrl+J"))
+                                        .child(hint_row("Run project", "Ctrl+R"))
+                                        .child(hint_row("Settings", "Ctrl+,")),
                                 )
                                 .into_any_element()
                         })
@@ -3960,6 +4288,7 @@ impl Render for WorkspaceView {
                 if this.open_project.is_none() && this.bottom_panel_visible {
                     this.welcome_syslog_open = true;
                 }
+                this.sync_status_bar_chrome(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {

@@ -98,9 +98,17 @@ pub struct LogosSourceMap {
 impl LogosSourceMap {
     pub fn from_text(text: &str) -> Self {
         let mut directive_lines = HashSet::new();
+        let mut spans = Vec::new();
         for (idx, line) in text.lines().enumerate() {
-            let trimmed = line.trim_start();
-            if LOGOS_DIRECTIVES.iter().any(|d| trimmed.starts_with(d)) {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            spans.clear();
+            LogosScanner::scan_line(line, 0, &mut spans);
+            if spans
+                .iter()
+                .any(|span| span.kind == HighlightKind::LogosDirective)
+            {
                 directive_lines.insert(idx as u32);
             }
         }
@@ -133,6 +141,7 @@ mod tests {
         let map = LogosSourceMap::from_text(src);
         assert!(!map.is_directive_line(0));
         assert!(map.is_directive_line(1));
+        assert!(map.is_directive_line(2));
         assert!(map.is_directive_line(3));
     }
 }

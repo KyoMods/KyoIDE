@@ -127,8 +127,17 @@ impl BuildBackend for AnathemaVmBackend {
             Some(flag) => format!("{flag} {} ", shell_quote(&container_name)),
             None => String::new(),
         };
+        let has_destination = req
+            .extra_args
+            .iter()
+            .any(|a| a == "-destination" || a.starts_with("-destination="));
+        let dest_arg = if has_destination {
+            ""
+        } else {
+            "-destination 'generic/platform=iOS' "
+        };
         let mut cmd = format!(
-            "xcodebuild {container_arg}-scheme {} -configuration {configuration} -sdk iphoneos CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY=\"\" CONFIGURATION_BUILD_DIR={} build",
+            "KYO_DEV_DIR=\"${{DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)}}\"; export DEVELOPER_DIR=\"$KYO_DEV_DIR\"; xcodebuild {container_arg}-scheme {} -configuration {configuration} -sdk iphoneos {dest_arg}CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY=\"\" CONFIGURATION_BUILD_DIR={} build",
             shell_quote(scheme),
             shell_quote(guest_out.as_str()),
         );
@@ -142,7 +151,8 @@ impl BuildBackend for AnathemaVmBackend {
             .exec_streaming(&cmd, Some(&guest_root), &env, ctx.log_tx.clone(), ctx.cancel.clone())
             .await?;
         if res.exit_code != 0 {
-            let lower = res.stdout_tail.to_ascii_lowercase();
+            let combined = format!("{}\n{}", res.stderr_tail, res.stdout_tail);
+            let lower = combined.to_ascii_lowercase();
             if lower.contains("have not agreed to the xcode license")
                 || lower.contains("xcodebuild -license")
             {
@@ -153,9 +163,22 @@ impl BuildBackend for AnathemaVmBackend {
                     exit_code: Some(res.exit_code),
                 });
             }
+            let detail = combined
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| {
+                    l.contains("error:")
+                        || l.contains("BUILD FAILED")
+                        || l.starts_with("xcodebuild: error:")
+                });
+            let message = match detail {
+                Some(line) => format!("xcodebuild exited with code {}: {line}", res.exit_code),
+                None => format!("xcodebuild exited with code {}", res.exit_code),
+            };
             return Err(KyoError::Build {
                 code: "XCODEBUILD_FAILED",
-                message: format!("xcodebuild exited with code {}", res.exit_code),
+                message,
                 exit_code: Some(res.exit_code),
             });
         }

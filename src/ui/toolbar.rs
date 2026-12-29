@@ -26,7 +26,7 @@ pub enum ToolbarEvent {
     StopClicked,
 }
 
-/// Custom 36px client-side titlebar matching Linear's flat graphite chrome.
+/// Custom 34px Zed-style client-side titlebar with crisp layered framing.
 pub struct ToolbarView {
     pub active_project_name: Option<String>,
     pub active_project_kind: ProjectKind,
@@ -557,7 +557,7 @@ impl Render for ToolbarView {
                             .w(px(28.0))
                             .h(px(26.0))
                             .rounded(px(5.0))
-                            .hover(move |s| s.bg(hover).text_color(theme.text_primary))
+                            .hover(move |s| s.bg(theme.danger).text_color(theme.on_accent))
                             .cursor_pointer()
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(ToolbarEvent::RequestQuit);

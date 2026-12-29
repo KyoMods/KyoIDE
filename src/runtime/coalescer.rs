@@ -30,6 +30,10 @@ pub enum UiEvent {
         server_id: &'static str,
         status: LspStatus,
     },
+    LspDocumentServerChanged {
+        path: HostPath,
+        server_id: Option<&'static str>,
+    },
     LspServersProbed(Vec<LspAvailability>),
     LspDiagnosticsUpdated {
         path: HostPath,

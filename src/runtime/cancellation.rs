@@ -10,6 +10,7 @@ use crate::types::{DeviceId, TaskId};
 pub enum TaskSlot {
     ActiveBuild,
     ActiveDeploy,
+    BuildLogWatch,
     DeviceWatch,
     Syslog(DeviceId),
     VmLifecycle,

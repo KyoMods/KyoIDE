@@ -38,6 +38,7 @@ impl DiagnosticStore {
         items.sort_by_key(|d| {
             (
                 d.suppressed_by_logos,
+                is_meta_fatal_diagnostic(d),
                 severity_rank(d.severity),
                 d.range.start.line,
                 d.range.start.character,
@@ -92,6 +93,17 @@ impl DiagnosticStore {
         });
         out
     }
+}
+
+/// Returns `true` for compiler meta-errors such as clang's `"Too many errors emitted, stopping now"`
+/// that duplicate an earlier root-cause diagnostic and should never mask it on line 1.
+pub fn is_meta_fatal_diagnostic(diag: &UiDiagnostic) -> bool {
+    if diag.code.as_deref() == Some("fatal_too_many_errors") {
+        return true;
+    }
+    diag.message
+        .to_ascii_lowercase()
+        .contains("too many errors emitted")
 }
 
 pub fn is_suppressed_by_logos(
@@ -194,5 +206,33 @@ mod tests {
         let visible = store.active_compiler_diagnostics();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].line, Some(3));
+    }
+
+    #[test]
+    fn sorts_meta_fatal_too_many_errors_after_root_cause() {
+        let path = HostPath(PathBuf::from("/tmp/Demo.m"));
+        let mut store = DiagnosticStore::new();
+        let meta = UiDiagnostic {
+            path: path.clone(),
+            range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+            severity: LspSeverity::ERROR,
+            source: Some("clang".to_owned()),
+            code: Some("fatal_too_many_errors".to_owned()),
+            message: "Too many errors emitted, stopping now".to_owned(),
+            suppressed_by_logos: false,
+        };
+        let root_cause = UiDiagnostic {
+            path: path.clone(),
+            range: Range::new(Position::new(0, 8), Position::new(0, 20)),
+            severity: LspSeverity::ERROR,
+            source: Some("clang".to_owned()),
+            code: Some("pp_file_not_found".to_owned()),
+            message: "In included file: 'UIKit/UIKit.h' file not found".to_owned(),
+            suppressed_by_logos: false,
+        };
+        let published = store.publish(path, vec![meta, root_cause]);
+        assert_eq!(published.len(), 2);
+        assert_eq!(published[0].code.as_deref(), Some("pp_file_not_found"));
+        assert!(is_meta_fatal_diagnostic(&published[1]));
     }
 }
