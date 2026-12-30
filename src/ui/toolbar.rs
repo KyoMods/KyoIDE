@@ -17,7 +17,12 @@ pub enum ToolbarEvent {
     NewProject,
     SelectProfile(BuildProfile),
     SetBazelRemote(bool),
+    SetTheosSideload(bool),
+    PickTheosTargetIpa,
+    CycleBazelTarget,
+    EditBuildFlags,
     ToggleSyslog,
+    ToggleWda,
     OpenSigning,
     OpenVmPanel,
     ToggleSimulator,
@@ -33,8 +38,12 @@ pub struct ToolbarView {
     pub active_project_kind: ProjectKind,
     pub active_profile: BuildProfile,
     pub bazel_remote_in_vm: bool,
+    pub bazel_target_label: Option<String>,
+    pub theos_sideload: bool,
+    pub theos_target_ipa_name: Option<String>,
     pub syslog_active: bool,
     pub simulator_open: bool,
+    pub wda_open: bool,
     pub sidebar_visible: bool,
     pub device_picker: Entity<DevicePickerView>,
 }
@@ -46,8 +55,12 @@ impl ToolbarView {
             active_project_kind: ProjectKind::Unknown,
             active_profile: BuildProfile::Xtool,
             bazel_remote_in_vm: false,
+            bazel_target_label: None,
+            theos_sideload: false,
+            theos_target_ipa_name: None,
             syslog_active: false,
             simulator_open: false,
+            wda_open: false,
             sidebar_visible: true,
             device_picker,
         }
@@ -283,69 +296,198 @@ impl Render for ToolbarView {
                                         .child("Xcode (VM)"),
                                 )
                                 .into_any_element()
+                        } else if self.active_project_kind == ProjectKind::Theos {
+                            let ipa_on = self.theos_sideload;
+                            let ipa_label = self
+                                .theos_target_ipa_name
+                                .clone()
+                                .unwrap_or_else(|| "Pick .ipa".to_owned());
+                            let mut group = div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .h(px(24.0))
+                                        .p(px(2.0))
+                                        .gap(px(2.0))
+                                        .rounded(theme.radius_sm())
+                                        .bg(theme.bg_badge)
+                                        .child(
+                                            div()
+                                                .id("theos-mode-deb")
+                                                .h(px(20.0))
+                                                .px(px(7.0))
+                                                .flex()
+                                                .items_center()
+                                                .rounded(px(4.0))
+                                                .bg(if !ipa_on {
+                                                    theme.bg_selected.into()
+                                                } else {
+                                                    Hsla::transparent_black()
+                                                })
+                                                .hover(move |s| s.bg(hover))
+                                                .font(fonts.ui(FontWeight::MEDIUM))
+                                                .text_size(px(11.0))
+                                                .text_color(if !ipa_on {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|_, _, _, cx| {
+                                                    cx.emit(ToolbarEvent::SetTheosSideload(false));
+                                                }))
+                                                .child("DEB"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("theos-mode-ipa")
+                                                .h(px(20.0))
+                                                .px(px(7.0))
+                                                .flex()
+                                                .items_center()
+                                                .rounded(px(4.0))
+                                                .bg(if ipa_on {
+                                                    theme.bg_selected.into()
+                                                } else {
+                                                    Hsla::transparent_black()
+                                                })
+                                                .hover(move |s| s.bg(hover))
+                                                .font(fonts.ui(FontWeight::MEDIUM))
+                                                .text_size(px(11.0))
+                                                .text_color(if ipa_on {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|_, _, _, cx| {
+                                                    cx.emit(ToolbarEvent::SetTheosSideload(true));
+                                                }))
+                                                .child("IPA"),
+                                        ),
+                                );
+                            if ipa_on {
+                                group = group.child(
+                                    div()
+                                        .id("theos-pick-ipa-btn")
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .max_w(px(130.0))
+                                        .flex()
+                                        .items_center()
+                                        .truncate()
+                                        .bg(theme.bg_badge)
+                                        .hover(move |s| s.bg(hover))
+                                        .rounded(theme.radius_sm())
+                                        .font(fonts.mono(FontWeight::NORMAL))
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_secondary)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.emit(ToolbarEvent::PickTheosTargetIpa);
+                                        }))
+                                        .child(ipa_label),
+                                );
+                            }
+                            group.into_any_element()
                         } else if is_bazel {
                             let remote_on = self.bazel_remote_in_vm;
+                            let target_label = self
+                                .bazel_target_label
+                                .clone()
+                                .unwrap_or_else(|| "Auto".to_owned());
                             div()
                                 .flex()
                                 .items_center()
-                                .h(px(24.0))
-                                .p(px(2.0))
-                                .gap(px(2.0))
-                                .rounded(theme.radius_sm())
-                                .bg(theme.bg_badge)
+                                .gap(px(4.0))
                                 .child(
                                     div()
-                                        .id("prof-bazel-local-btn")
-                                        .h(px(20.0))
-                                        .px(px(8.0))
                                         .flex()
                                         .items_center()
-                                        .rounded(px(4.0))
-                                        .bg(if !remote_on {
-                                            theme.bg_selected.into()
-                                        } else {
-                                            Hsla::transparent_black()
-                                        })
-                                        .hover(move |s| s.bg(hover))
-                                        .font(fonts.ui(FontWeight::MEDIUM))
-                                        .text_size(px(11.0))
-                                        .text_color(if !remote_on {
-                                            theme.text_primary
-                                        } else {
-                                            theme.text_muted
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.emit(ToolbarEvent::SetBazelRemote(false));
-                                        }))
-                                        .child("Bazel"),
+                                        .h(px(24.0))
+                                        .p(px(2.0))
+                                        .gap(px(2.0))
+                                        .rounded(theme.radius_sm())
+                                        .bg(theme.bg_badge)
+                                        .child(
+                                            div()
+                                                .id("prof-bazel-local-btn")
+                                                .h(px(20.0))
+                                                .px(px(8.0))
+                                                .flex()
+                                                .items_center()
+                                                .rounded(px(4.0))
+                                                .bg(if !remote_on {
+                                                    theme.bg_selected.into()
+                                                } else {
+                                                    Hsla::transparent_black()
+                                                })
+                                                .hover(move |s| s.bg(hover))
+                                                .font(fonts.ui(FontWeight::MEDIUM))
+                                                .text_size(px(11.0))
+                                                .text_color(if !remote_on {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|_, _, _, cx| {
+                                                    cx.emit(ToolbarEvent::SetBazelRemote(false));
+                                                }))
+                                                .child("Bazel"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("prof-bazel-vm-btn")
+                                                .h(px(20.0))
+                                                .px(px(8.0))
+                                                .flex()
+                                                .items_center()
+                                                .rounded(px(4.0))
+                                                .bg(if remote_on {
+                                                    theme.bg_selected.into()
+                                                } else {
+                                                    Hsla::transparent_black()
+                                                })
+                                                .hover(move |s| s.bg(hover))
+                                                .font(fonts.ui(FontWeight::MEDIUM))
+                                                .text_size(px(11.0))
+                                                .text_color(if remote_on {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|_, _, _, cx| {
+                                                    cx.emit(ToolbarEvent::SetBazelRemote(true));
+                                                }))
+                                                .child("Bazel (VM)"),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .id("prof-bazel-vm-btn")
-                                        .h(px(20.0))
+                                        .id("bazel-target-btn")
+                                        .h(px(24.0))
                                         .px(px(8.0))
+                                        .max_w(px(140.0))
                                         .flex()
                                         .items_center()
-                                        .rounded(px(4.0))
-                                        .bg(if remote_on {
-                                            theme.bg_selected.into()
-                                        } else {
-                                            Hsla::transparent_black()
-                                        })
+                                        .truncate()
+                                        .bg(theme.bg_badge)
                                         .hover(move |s| s.bg(hover))
-                                        .font(fonts.ui(FontWeight::MEDIUM))
-                                        .text_size(px(11.0))
-                                        .text_color(if remote_on {
-                                            theme.text_primary
-                                        } else {
-                                            theme.text_muted
-                                        })
+                                        .rounded(theme.radius_sm())
+                                        .font(fonts.mono(FontWeight::NORMAL))
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_secondary)
                                         .cursor_pointer()
                                         .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.emit(ToolbarEvent::SetBazelRemote(true));
+                                            cx.emit(ToolbarEvent::CycleBazelTarget);
                                         }))
-                                        .child("Bazel (VM)"),
+                                        .child(target_label),
                                 )
                                 .into_any_element()
                         } else {
@@ -359,11 +501,7 @@ impl Render for ToolbarView {
                                 .font(fonts.ui(FontWeight::MEDIUM))
                                 .text_size(px(11.5))
                                 .text_color(theme.text_muted)
-                                .child(match self.active_project_kind {
-                                    ProjectKind::Theos => "Theos",
-                                    ProjectKind::Bazel => "Bazel",
-                                    _ => self.active_profile.label(),
-                                })
+                                .child(self.active_profile.label())
                                 .into_any_element()
                         };
 
@@ -372,6 +510,25 @@ impl Render for ToolbarView {
                             .items_center()
                             .gap(px(6.0))
                             .child(profile_control)
+                            .child(
+                                div()
+                                    .id("build-args-btn")
+                                    .h(px(24.0))
+                                    .px(px(7.0))
+                                    .flex()
+                                    .items_center()
+                                    .bg(theme.bg_badge)
+                                    .hover(move |s| s.bg(hover))
+                                    .rounded(theme.radius_sm())
+                                    .font(fonts.mono(FontWeight::NORMAL))
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ToolbarEvent::EditBuildFlags);
+                                    }))
+                                    .child("Args"),
+                            )
                             .child(self.device_picker.clone());
 
                         if is_vm_active {
@@ -399,6 +556,43 @@ impl Render for ToolbarView {
                         }
 
                         row.child(
+                                div()
+                                    .id("wda-toggle-btn")
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .bg(if self.wda_open {
+                                        theme.bg_selected
+                                    } else {
+                                        theme.bg_badge
+                                    })
+                                    .hover(move |s| s.bg(hover))
+                                    .rounded(theme.radius_sm())
+                                    .font(fonts.ui(FontWeight::MEDIUM))
+                                    .text_size(px(11.5))
+                                    .text_color(if self.wda_open {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ToolbarEvent::ToggleWda);
+                                    }))
+                                    .child(icon(
+                                        Icon::Smartphone,
+                                        12.0,
+                                        if self.wda_open {
+                                            theme.success
+                                        } else {
+                                            theme.text_muted
+                                        },
+                                    ))
+                                    .child("Phone"),
+                            )
+                            .child(
                                 div()
                                     .id("sim-toggle-btn")
                                     .h(px(24.0))

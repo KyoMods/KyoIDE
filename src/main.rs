@@ -64,8 +64,8 @@ async fn run_cli_build(project_path: std::path::PathBuf) -> anyhow::Result<()> {
     use kyo_ide::device::manager::DeviceManager;
     use kyo_ide::platform::default_build_environment;
     use kyo_ide::project::generator::{detect_project_kind, project_profile};
+    use kyo_ide::signing::default_signing_engine;
     use kyo_ide::signing::engine::{PatchOptions, SigningEngine};
-    use kyo_ide::signing::zsign_engine::ZsignEngine;
     use kyo_ide::types::{BuildConfiguration, BuildPhase, BuildProfile, HostPath};
     use kyo_ide::vm::controller::VmController;
     use kyo_ide::vm::qemu_controller::{QemuAnathemaController, UnconfiguredVmController};
@@ -104,7 +104,8 @@ async fn run_cli_build(project_path: std::path::PathBuf) -> anyhow::Result<()> {
     } else {
         Arc::new(UnconfiguredVmController::new(Arc::clone(&env)))
     };
-    let signer: Arc<dyn SigningEngine> = Arc::new(ZsignEngine::new(cfg.zsign_path.clone()));
+    let signer: Arc<dyn SigningEngine> =
+        default_signing_engine(cfg.signing_backend, cfg.zsign_path.clone());
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
     let devices: Arc<dyn DeviceManager> = Arc::new(IdeviceManager::new());
 
@@ -155,8 +156,8 @@ async fn run_cli_build(project_path: std::path::PathBuf) -> anyhow::Result<()> {
         },
         device_id: None,
         device_name: None,
-        identity: cfg.identities.first().cloned(),
-        profile: cfg.profiles.first().cloned(),
+        identity: cfg.selected_identity().cloned(),
+        profile: cfg.selected_profile().cloned(),
         patch_options: PatchOptions::default(),
         jailbreak_ssh: None,
     };
@@ -237,15 +238,29 @@ fn main() {
 
             cx.on_app_quit(|cx| {
                 cx.global::<AppState>().cancellations.cancel_all();
+                kyo_ide::device::airplay::shutdown_all_airplay_processes();
                 cx.global_mut::<GlobalTokio>().shutdown();
                 async {}
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(1240.0), px(790.0)), cx);
+            let (win_w, win_h, win_max) = {
+                let s = &cx.global::<AppState>().config.session;
+                (
+                    s.window_width.unwrap_or(1240.0).clamp(800.0, 3840.0),
+                    s.window_height.unwrap_or(790.0).clamp(560.0, 2160.0),
+                    s.window_maximized,
+                )
+            };
+            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+            let window_bounds = if win_max {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
             let options = WindowOptions {
                 window_background: WindowBackgroundAppearance::Opaque,
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 titlebar: Some(TitlebarOptions {
                     title: Some("KyoIDE".into()),
                     appears_transparent: true,
@@ -271,4 +286,6 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+
+    kyo_ide::device::airplay::shutdown_all_airplay_processes();
 }

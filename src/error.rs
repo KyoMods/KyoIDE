@@ -24,7 +24,7 @@ pub enum KyoError {
     #[error("[{code}] Signing failed (zsign): {message}")]
     Signing { code: &'static str, message: String },
 
-    #[error("[{code}] Device error ({udid:?}): {message}")]
+    #[error("[{code}] {message}")]
     Device {
         code: &'static str,
         udid: Option<String>,

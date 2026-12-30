@@ -33,6 +33,26 @@ impl BottomTab {
         (BottomTab::VmConsole, "VM console"),
         (BottomTab::VmSsh, "Anathema SSH"),
     ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::BuildLog => "build_log",
+            Self::Syslog => "syslog",
+            Self::Problems => "problems",
+            Self::VmConsole => "vm_console",
+            Self::VmSsh => "vm_ssh",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "syslog" => Self::Syslog,
+            "problems" => Self::Problems,
+            "vm_console" => Self::VmConsole,
+            "vm_ssh" => Self::VmSsh,
+            _ => Self::BuildLog,
+        }
+    }
 }
 
 pub struct BottomPanelView {
@@ -155,14 +175,8 @@ impl Render for BottomPanelView {
         div()
             .flex()
             .flex_col()
-            .h(px(if self.active_tab == BottomTab::VmSsh {
-                308.0
-            } else {
-                248.0
-            }))
+            .size_full()
             .bg(theme.bg_sidebar)
-            .border_t_1()
-            .border_color(theme.border_strong)
             .child(
                 div()
                     .flex()

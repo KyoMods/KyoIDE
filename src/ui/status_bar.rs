@@ -16,6 +16,7 @@ pub enum StatusBarEvent {
     ToggleBottomPanel,
     OpenBuildLog,
     OpenProblems,
+    OpenGitModal,
     OpenLspSettings,
     ToggleSyslog,
 }
@@ -35,6 +36,8 @@ pub struct StatusBarView {
     pub problem_count: usize,
     pub has_kvm: bool,
     pub build_status: Option<String>,
+    pub git_branch: Option<String>,
+    pub git_changed: usize,
     pub lsp_status: LspStatus,
     pub lsp_server_name: Option<String>,
     pub cursor_pos: Option<(usize, usize)>,
@@ -57,6 +60,8 @@ impl StatusBarView {
             problem_count: 0,
             has_kvm: false,
             build_status: None,
+            git_branch: None,
+            git_changed: 0,
             lsp_status: LspStatus::Stopped,
             lsp_server_name: None,
             cursor_pos: None,
@@ -252,6 +257,23 @@ impl Render for StatusBarView {
                             .h(px(12.0))
                             .bg(theme.border_hairline),
                     )
+                    .when_some(self.git_branch.clone(), |el, branch| {
+                        let label = if self.git_changed > 0 {
+                            format!("{branch} · {}", self.git_changed)
+                        } else {
+                            branch
+                        };
+                        el.child(status_item(
+                            "sb-git-branch",
+                            if self.git_changed > 0 {
+                                theme.caution.into()
+                            } else {
+                                theme.text_secondary.into()
+                            },
+                            label,
+                            Some(StatusBarEvent::OpenGitModal),
+                        ))
+                    })
                     .when_some(self.build_status.clone(), |el, text| {
                         el.child(status_item(
                             "sb-build-status",

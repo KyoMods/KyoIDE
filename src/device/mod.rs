@@ -1,5 +1,9 @@
+pub mod airplay;
+pub mod commands;
 pub mod deb_deployer;
 pub mod idevice_manager;
 pub mod manager;
 pub mod port_forward;
 pub mod tunnel;
+pub mod wda;
+pub mod wda_setup;

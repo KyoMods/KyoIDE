@@ -223,7 +223,7 @@ KyoIDE/
 name = "kyo-ide"
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-only"
 description = "Native Rust + GPUI cross-platform iOS IDE for Linux and Windows (no Mac required)"
 build = "build.rs"
 

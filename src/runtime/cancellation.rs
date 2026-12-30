@@ -14,6 +14,7 @@ pub enum TaskSlot {
     DeviceWatch,
     SimulatorStream,
     Syslog(DeviceId),
+    WdaStream,
     VmLifecycle,
     LspServer,
     WslBootstrap,

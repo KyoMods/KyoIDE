@@ -479,14 +479,10 @@ impl Render for SimulatorView {
 
         div()
             .id("simulator-pane")
-            .w(px(336.0))
-            .h_full()
-            .flex_shrink_0()
+            .size_full()
             .flex()
             .flex_col()
             .bg(theme.bg_sidebar)
-            .border_l_1()
-            .border_color(theme.border_hairline)
             // Header
             .child(
                 div()

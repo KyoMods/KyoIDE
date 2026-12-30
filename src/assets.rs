@@ -10,6 +10,7 @@ pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon/kyoide-256.pn
 const ICONS: &[(&str, &[u8])] = &[
     ("icons/activity.svg", include_bytes!("../assets/icons/activity.svg")),
     ("icons/alt-arrow-down.svg", include_bytes!("../assets/icons/alt-arrow-down.svg")),
+    ("icons/camera.svg", include_bytes!("../assets/icons/camera.svg")),
     ("icons/check.svg", include_bytes!("../assets/icons/check.svg")),
     ("icons/chevron-left.svg", include_bytes!("../assets/icons/chevron-left.svg")),
     ("icons/chevron-right.svg", include_bytes!("../assets/icons/chevron-right.svg")),
@@ -19,7 +20,9 @@ const ICONS: &[(&str, &[u8])] = &[
     ("icons/file.svg", include_bytes!("../assets/icons/file.svg")),
     ("icons/folder.svg", include_bytes!("../assets/icons/folder.svg")),
     ("icons/folder-open.svg", include_bytes!("../assets/icons/folder-open.svg")),
+    ("icons/home.svg", include_bytes!("../assets/icons/home.svg")),
     ("icons/layers.svg", include_bytes!("../assets/icons/layers.svg")),
+    ("icons/lock.svg", include_bytes!("../assets/icons/lock.svg")),
     ("icons/magnifier.svg", include_bytes!("../assets/icons/magnifier.svg")),
     ("icons/minus.svg", include_bytes!("../assets/icons/minus.svg")),
     ("icons/panel-bottom.svg", include_bytes!("../assets/icons/panel-bottom.svg")),
@@ -33,6 +36,10 @@ const ICONS: &[(&str, &[u8])] = &[
     ("icons/stop.svg", include_bytes!("../assets/icons/stop.svg")),
     ("icons/terminal.svg", include_bytes!("../assets/icons/terminal.svg")),
     ("icons/trash.svg", include_bytes!("../assets/icons/trash.svg")),
+    ("icons/usb.svg", include_bytes!("../assets/icons/usb.svg")),
+    ("icons/volume.svg", include_bytes!("../assets/icons/volume.svg")),
+    ("icons/volume-mute.svg", include_bytes!("../assets/icons/volume-mute.svg")),
+    ("icons/wifi.svg", include_bytes!("../assets/icons/wifi.svg")),
 ];
 
 const APP_ASSETS: &[(&str, &[u8])] = &[

@@ -33,6 +33,7 @@ pub async fn start_usb_port_forward(
                     let Ok((mut client, _)) = accepted else {
                         break;
                     };
+                    let _ = client.set_nodelay(true);
                     let conn_addr = addr.clone();
                     let conn_udid = task_udid.clone();
                     let conn_cancel = task_cancel.clone();

@@ -3,7 +3,8 @@ use gpui::{App, KeyBinding};
 use crate::app::actions::{
     ClearActiveLog, CloseActiveTab, CycleBuildProfile, DismissOverlay, NewProject, OpenProject,
     OpenSettings, Quit, RefreshDevices, RunProject, SaveFile, StopActiveTask, ToggleBottomPanel,
-    ToggleCommandPalette, ToggleSidebar, ToggleSyslog,
+    ToggleCommandPalette, ToggleGoToSymbol, ToggleProjectSearch, ToggleSidebar,
+    ToggleSplitEditor, ToggleSyslog, OpenGitModal,
 };
 
 pub fn register_default_keybindings(cx: &mut App) {
@@ -24,6 +25,10 @@ pub fn register_default_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-w", CloseActiveTab, None),
         KeyBinding::new("ctrl-p", ToggleCommandPalette, None),
         KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, None),
+        KeyBinding::new("ctrl-shift-f", ToggleProjectSearch, None),
+        KeyBinding::new("ctrl-shift-o", ToggleGoToSymbol, None),
+        KeyBinding::new("ctrl-shift-g", OpenGitModal, None),
+        KeyBinding::new("ctrl-\\", ToggleSplitEditor, None),
         KeyBinding::new("escape", DismissOverlay, None),
     ]);
 }

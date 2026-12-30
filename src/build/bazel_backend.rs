@@ -87,6 +87,55 @@ impl BazelBackend {
     }
 }
 
+/// Scans `BUILD` / `BUILD.bazel` files at root and up to 2 directory levels deep for
+/// `ios_application(name = "...")` targets and returns sorted Bazel labels.
+pub fn list_bazel_ios_targets(root: &Path) -> Vec<String> {
+    let mut labels = Vec::new();
+    fn visit(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+        if depth > 2 {
+            return;
+        }
+        for fname in ["BUILD", "BUILD.bazel"] {
+            let p = dir.join(fname);
+            if let Ok(content) = fs::read_to_string(&p) {
+                let pkg = dir
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                for caps in IOS_APP_TARGET_RE.captures_iter(&content) {
+                    if let Some(m) = caps.get(1) {
+                        let name = m.as_str();
+                        let label = if pkg.is_empty() {
+                            format!("//:{name}")
+                        } else {
+                            format!("//{pkg}:{name}")
+                        };
+                        if !out.contains(&label) {
+                            out.push(label);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(rd) = fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') || name.starts_with("bazel-") || name == "target" {
+                        continue;
+                    }
+                    visit(root, &path, depth + 1, out);
+                }
+            }
+        }
+    }
+    visit(root, root, 0, &mut labels);
+    labels.sort();
+    labels
+}
+
 /// Extracts built `.ipa` or `.app` paths printed by `bazel build --show_result=10`.
 pub fn parse_bazel_artifact_paths(output: &str) -> Vec<String> {
     let mut out = Vec::new();

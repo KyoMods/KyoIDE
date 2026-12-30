@@ -128,7 +128,6 @@ impl QemuAnathemaController {
             self.cfg.ssh_host_port
         ));
 
-        #[cfg(feature = "simulator-vnc")]
         if let Some(vnc_port) = self.cfg.vnc_port {
             let display = vnc_port.saturating_sub(5900);
             spec.args.push("-vnc".to_owned());
@@ -160,6 +159,10 @@ impl QemuAnathemaController {
         {
             spec.args[pos + 1] = "vnc=127.0.0.1:0".to_owned();
         }
+        if let Some(pos) = spec.args.iter().position(|a| a == "-vnc") {
+            let end = (pos + 2).min(spec.args.len());
+            spec.args.drain(pos..end);
+        }
         spec.args.push("-drive".to_owned());
         spec.args.push(format!(
             "file={installer},format=raw,if=none,id=anathema_usb,readonly=on"
@@ -178,6 +181,10 @@ impl QemuAnathemaController {
             && pos + 1 < spec.args.len()
         {
             spec.args[pos + 1] = "vnc=127.0.0.1:0".to_owned();
+        }
+        if let Some(pos) = spec.args.iter().position(|a| a == "-vnc") {
+            let end = (pos + 2).min(spec.args.len());
+            spec.args.drain(pos..end);
         }
         spec
     }

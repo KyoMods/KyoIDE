@@ -141,4 +141,45 @@ mod tests {
         assert_eq!(cfg.active_profile, BuildProfile::Theos);
         assert!(cfg.extra_build_args.is_empty());
     }
+
+    #[test]
+    fn loads_legacy_config_without_session_fields_and_round_trips_new_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::from_dir(HostPath(dir.path().to_path_buf()));
+        let legacy = r#"
+schema_version = 1
+theme = "IBM Plex Sans"
+editor_font_family = "Lilex"
+editor_font_size = 14.0
+tab_size = 4
+wsl_distro_name = "KyoLinux"
+default_profile = "Xtool"
+identities = []
+profiles = []
+recent_projects = []
+"#;
+        fs::write(store.config_file().as_path(), legacy).expect("write legacy");
+        let mut cfg = store.load().expect("load legacy");
+        assert_eq!(cfg.session.bottom_panel_tab, "build_log");
+        assert_eq!(cfg.session.wda_tab, "screen");
+        assert!(!cfg.session.wda_auto_connect);
+        assert!(!cfg.session.window_maximized);
+
+        cfg.session.window_maximized = true;
+        cfg.session.bottom_panel_tab = "syslog".to_owned();
+        cfg.session.wda_tab = "apps".to_owned();
+        cfg.session.wda_auto_connect = true;
+        cfg.session.split_tab = Some(HostPath(dir.path().join("Split.swift")));
+        store.save(&cfg).expect("save updated");
+
+        let reloaded = store.load().expect("reload updated");
+        assert!(reloaded.session.window_maximized);
+        assert_eq!(reloaded.session.bottom_panel_tab, "syslog");
+        assert_eq!(reloaded.session.wda_tab, "apps");
+        assert!(reloaded.session.wda_auto_connect);
+        assert_eq!(
+            reloaded.session.split_tab,
+            Some(HostPath(dir.path().join("Split.swift")))
+        );
+    }
 }

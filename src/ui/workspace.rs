@@ -5,24 +5,34 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, PathPromptOptions, Render,
     StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowOptions,
     div, px, size,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeTarget {
+    Sidebar,
+    Bottom,
+    Right,
+}
+
 use crate::app::actions::{
     BackToWelcome, ClearActiveLog, CloseActiveTab, CycleBuildProfile, DismissOverlay, NewProject,
-    OpenProject, OpenSettings, Quit, RefreshDevices, RunProject, SaveFile, StopActiveTask,
-    ToggleBottomPanel, ToggleCommandPalette, ToggleSidebar, ToggleSyslog,
+    OpenGitModal, OpenProject, OpenSettings, Quit, RefreshDevices, RunProject, SaveFile,
+    StopActiveTask, ToggleBottomPanel, ToggleCommandPalette, ToggleGoToSymbol,
+    ToggleProjectSearch, ToggleSidebar, ToggleSplitEditor, ToggleSyslog,
 };
 use crate::app::app_state::AppState;
 use crate::app::tokio_bridge::GlobalTokio;
 use crate::build::backend::{BuildRequest, ProjectManifest, TheosDeployMode};
+use crate::build::bazel_backend::list_bazel_ios_targets;
 use crate::build::orchestrator::{BuildOrchestrator, RunPipelineRequest};
 use crate::config::store::ConfigStore;
 use crate::device::manager::DeviceWatchEvent;
 use crate::editor::state::{DocumentId, DocumentState};
+use crate::editor::symbols::extract_symbols;
 use crate::editor::view::{EditorView, EditorViewEvent};
 use crate::lsp::client::{LspStatus, UiDiagnostic};
 use crate::lsp::coordinator::{
@@ -34,6 +44,7 @@ use crate::platform::wsl_bootstrap::WslConfigPatch;
 use crate::project::generator::{
     NewProjectSpec, ProjectTemplate, create_project, detect_project_kind, project_profile,
 };
+use crate::project::git::{GitFileStatus, fetch_file_line_diff, fetch_repo_status};
 use crate::project::watcher::spawn_file_watcher;
 use crate::runtime::build_log_file::{
     global_build_log_path, project_build_log_path, run_build_log_tailer,
@@ -46,12 +57,13 @@ use crate::types::{
     LogStreamKind, ProjectKind, ToastKind, ToastMessage,
 };
 use crate::ui::bottom_panel::{BottomPanelEvent, BottomPanelView, BottomTab};
-use crate::ui::command_palette::{CommandPaletteEvent, CommandPaletteView};
+use crate::ui::command_palette::{CommandPaletteEvent, CommandPaletteView, PaletteMode};
 use crate::ui::components::{Keycap, SectionLabel};
-use crate::ui::icon::{Icon, icon};
-use crate::ui::log_console::LogConsoleEvent;
 use crate::ui::device_picker::{DevicePickerEvent, DevicePickerView};
 use crate::ui::diagnostics_view::DiagnosticsEvent;
+use crate::ui::git_modal::{GitModalEvent, GitModalView};
+use crate::ui::icon::{Icon, icon};
+use crate::ui::log_console::LogConsoleEvent;
 use crate::ui::new_project_modal::{NewProjectModal, NewProjectModalEvent};
 use crate::ui::settings_modal::{SettingsModalEvent, SettingsModalView};
 use crate::ui::sidebar_tree::{SidebarTreeEvent, SidebarTreeView};
@@ -60,10 +72,12 @@ use crate::ui::simulator_view::{SimulatorView, SimulatorViewEvent};
 use crate::ui::ssh_console::SshConsoleEvent;
 use crate::ui::status_bar::{StatusBarEvent, StatusBarView};
 use crate::ui::tab_bar::{TabBarEvent, TabBarView, TabItem};
+use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::toast_host::ToastHost;
 use crate::ui::toolbar::{ToolbarEvent, ToolbarView};
 use crate::ui::vm_panel::{VmPanelEvent, VmPanelView};
 use crate::ui::vnc_view::{VncView, VncViewEvent};
+use crate::ui::wda_view::{WdaView, WdaViewEvent};
 use crate::ui::welcome_view::{WelcomeEvent, WelcomeView};
 use crate::ui::wsl_wizard_modal::{WslWizardEvent, WslWizardModalView};
 use crate::vm::controller::VmLifecycleState;
@@ -84,6 +98,13 @@ pub struct WorkspaceView {
     settings_window: Option<WindowHandle<SettingsModalView>>,
     vm_panel: Option<Entity<VmPanelView>>,
     simulator_view: Option<Entity<SimulatorView>>,
+    wda_view: Option<Entity<WdaView>>,
+    git_modal: Option<Entity<GitModalView>>,
+    git_status: HashMap<HostPath, GitFileStatus>,
+    git_branch: Option<String>,
+    bazel_targets: Vec<String>,
+    build_flags_modal_open: bool,
+    build_flags_input: Option<Entity<TextInput>>,
     vnc_view: Option<Entity<VncView>>,
     xcode_xip_path: Option<HostPath>,
     wsl_wizard: Option<Entity<WslWizardModalView>>,
@@ -93,6 +114,10 @@ pub struct WorkspaceView {
     vm_bazel_version: Option<String>,
     vm_busy: bool,
     vm_notice: Option<String>,
+    vm_sdks_catalog: Option<crate::vm::xcode_setup::XcodeCatalog>,
+    vm_sdks_loading: bool,
+    vm_sdks_error: Option<String>,
+    vm_sdks_installing: std::collections::HashSet<crate::vm::xcode_setup::XcodeComponentId>,
     xcode_license_pending: bool,
     ssh_term_tx: Option<flume::Sender<crate::vm::ssh_terminal::SshTermInput>>,
     ssh_term_cancel: Option<tokio_util::sync::CancellationToken>,
@@ -100,11 +125,15 @@ pub struct WorkspaceView {
     force_quit: bool,
     stopping_for_quit: bool,
     window_close_hooked: bool,
+    restoring_session: bool,
+    last_window_bounds: Option<(f32, f32, bool)>,
     open_project: Option<HostPath>,
     active_project_kind: ProjectKind,
     documents: Vec<Entity<DocumentState>>,
     active_doc: Option<DocumentId>,
     editor_view: Option<Entity<EditorView>>,
+    split_doc: Option<DocumentId>,
+    split_editor_view: Option<Entity<EditorView>>,
     next_doc_id: u64,
     watcher_cancel: Option<tokio_util::sync::CancellationToken>,
     lsp: Option<LspCoordinatorHandle>,
@@ -114,6 +143,10 @@ pub struct WorkspaceView {
     lsp_server_statuses: HashMap<&'static str, LspStatus>,
     bottom_panel_visible: bool,
     sidebar_visible: bool,
+    sidebar_width: f32,
+    bottom_panel_height: f32,
+    right_panel_width: f32,
+    resize_drag: Option<(ResizeTarget, f32, f32)>,
     welcome_syslog_open: bool,
     build_log_watch_active: bool,
     active_profile: BuildProfile,
@@ -145,7 +178,12 @@ impl WorkspaceView {
                 }
                 ToolbarEvent::SelectProfile(profile) => this.set_project_profile(*profile, cx),
                 ToolbarEvent::SetBazelRemote(remote) => this.set_bazel_remote(*remote, cx),
+                ToolbarEvent::SetTheosSideload(enabled) => this.set_theos_sideload(*enabled, cx),
+                ToolbarEvent::PickTheosTargetIpa => this.pick_theos_target_ipa(cx),
+                ToolbarEvent::CycleBazelTarget => this.cycle_bazel_target(cx),
+                ToolbarEvent::EditBuildFlags => this.open_build_flags_modal(cx),
                 ToolbarEvent::ToggleSyslog => this.toggle_syslog(cx),
+                ToolbarEvent::ToggleWda => this.toggle_wda_view(cx),
                 ToolbarEvent::OpenSigning => this.open_signing_modal(cx),
                 ToolbarEvent::OpenVmPanel => this.open_vm_panel(cx),
                 ToolbarEvent::ToggleSimulator => this.toggle_simulator_view(cx),
@@ -192,6 +230,7 @@ impl WorkspaceView {
                         bp.active_tab = BottomTab::Syslog;
                         cx.notify();
                     });
+                    this.persist_layout_state(None, cx);
                     cx.notify();
                 }
                 WelcomeEvent::RefreshDevices => this.refresh_devices(cx),
@@ -256,10 +295,17 @@ impl WorkspaceView {
                         this.check_xcode_license(false, cx);
                     }
                 }
-                BottomPanelEvent::TabSelected(_) => {}
+                BottomPanelEvent::TabSelected(tab) => {
+                    if !this.restoring_session {
+                        let tab_id = tab.id().to_owned();
+                        cx.global_mut::<AppState>()
+                            .update_session(|s| s.bottom_panel_tab = tab_id);
+                    }
+                }
                 BottomPanelEvent::CloseRequested => {
                     this.bottom_panel_visible = false;
                     this.sync_status_bar_chrome(cx);
+                    this.persist_layout_state(None, cx);
                     cx.notify();
                 }
             },
@@ -270,6 +316,9 @@ impl WorkspaceView {
             &build_console_entity,
             |this, _, event: &LogConsoleEvent, cx| match event {
                 LogConsoleEvent::ToggleWatchFile => this.toggle_build_log_watch(cx),
+                LogConsoleEvent::OpenLocation { path, line, column } => {
+                    this.open_log_location(path, *line, *column, cx);
+                }
             },
         ));
 
@@ -283,6 +332,7 @@ impl WorkspaceView {
                         this.welcome_syslog_open = true;
                     }
                     this.sync_status_bar_chrome(cx);
+                    this.persist_layout_state(None, cx);
                     cx.notify();
                 }
                 StatusBarEvent::OpenBuildLog => {
@@ -295,6 +345,7 @@ impl WorkspaceView {
                         cx.notify();
                     });
                     this.sync_status_bar_chrome(cx);
+                    this.persist_layout_state(None, cx);
                     cx.notify();
                 }
                 StatusBarEvent::OpenProblems => {
@@ -304,6 +355,7 @@ impl WorkspaceView {
                         cx.notify();
                     });
                     this.sync_status_bar_chrome(cx);
+                    this.persist_layout_state(None, cx);
                     cx.notify();
                 }
                 StatusBarEvent::OpenLspSettings => {
@@ -311,6 +363,9 @@ impl WorkspaceView {
                 }
                 StatusBarEvent::ToggleSyslog => {
                     this.toggle_syslog(cx);
+                }
+                StatusBarEvent::OpenGitModal => {
+                    this.open_git_modal(cx);
                 }
             },
         ));
@@ -342,6 +397,18 @@ impl WorkspaceView {
             },
         ));
 
+        let saved_session = cx.global::<AppState>().config.session.clone();
+        let bottom_panel_visible = saved_session.bottom_panel_visible;
+        let sidebar_visible = saved_session.sidebar_visible;
+        let sidebar_width = saved_session.sidebar_width.clamp(160.0, 520.0);
+        let bottom_panel_height = saved_session.bottom_panel_height.clamp(110.0, 620.0);
+        let right_panel_width = saved_session.right_panel_width.clamp(240.0, 820.0);
+        let saved_bottom_tab = BottomTab::from_id(&saved_session.bottom_panel_tab);
+        bottom_panel.update(cx, |bp, cx| {
+            bp.active_tab = saved_bottom_tab;
+            cx.notify();
+        });
+
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             toolbar,
@@ -358,6 +425,13 @@ impl WorkspaceView {
             settings_window: None,
             vm_panel: None,
             simulator_view: None,
+            wda_view: None,
+            git_modal: None,
+            git_status: HashMap::new(),
+            git_branch: None,
+            bazel_targets: Vec::new(),
+            build_flags_modal_open: false,
+            build_flags_input: None,
             vnc_view: None,
             xcode_xip_path: None,
             wsl_wizard: None,
@@ -367,6 +441,10 @@ impl WorkspaceView {
             vm_bazel_version: None,
             vm_busy: false,
             vm_notice: None,
+            vm_sdks_catalog: None,
+            vm_sdks_loading: false,
+            vm_sdks_error: None,
+            vm_sdks_installing: std::collections::HashSet::new(),
             xcode_license_pending: false,
             ssh_term_tx: None,
             ssh_term_cancel: None,
@@ -374,11 +452,15 @@ impl WorkspaceView {
             force_quit: false,
             stopping_for_quit: false,
             window_close_hooked: false,
+            restoring_session: true,
+            last_window_bounds: None,
             open_project: None,
             active_project_kind: ProjectKind::Unknown,
             documents: Vec::new(),
             active_doc: None,
             editor_view: None,
+            split_doc: None,
+            split_editor_view: None,
             next_doc_id: 1,
             watcher_cancel: None,
             lsp: None,
@@ -386,8 +468,12 @@ impl WorkspaceView {
             lsp_doc_servers: HashMap::new(),
             lsp_availability: Vec::new(),
             lsp_server_statuses: HashMap::new(),
-            bottom_panel_visible: true,
-            sidebar_visible: true,
+            bottom_panel_visible,
+            sidebar_visible,
+            sidebar_width,
+            bottom_panel_height,
+            right_panel_width,
+            resize_drag: None,
             welcome_syslog_open: false,
             build_log_watch_active: false,
             active_profile: initial_profile,
@@ -399,13 +485,53 @@ impl WorkspaceView {
 
         this.toolbar.update(cx, |tb, cx| {
             tb.active_profile = initial_profile;
+            tb.sidebar_visible = sidebar_visible;
             cx.notify();
         });
         this.status_bar.update(cx, |sb, cx| {
             sb.active_profile = initial_profile;
+            sb.sidebar_visible = sidebar_visible;
+            sb.bottom_panel_visible = bottom_panel_visible;
             cx.notify();
         });
         this.sync_build_log_watch_target(cx);
+
+        // Restore previous project, open tabs, active tab, split pane, and Phone panel seamlessly
+        // without rewriting config.toml once per restored tab.
+        if let Some(last_proj) = saved_session.last_open_project
+            && last_proj.as_path().is_dir()
+        {
+            let saved_tabs = saved_session.open_tabs;
+            let saved_active = saved_session.active_tab;
+            let saved_split = saved_session.split_tab;
+            this.open_project_at(last_proj, cx);
+            let mut active_id = None;
+            let mut split_id = None;
+            for tab_path in saved_tabs {
+                if tab_path.as_path().is_file() {
+                    this.open_document(tab_path.clone(), cx);
+                    if saved_active.as_ref() == Some(&tab_path) {
+                        active_id = this.active_doc;
+                    }
+                    if saved_split.as_ref() == Some(&tab_path) {
+                        split_id = this.active_doc;
+                    }
+                }
+            }
+            if let Some(id) = active_id {
+                this.select_document(id, cx);
+            }
+            if let Some(id) = split_id {
+                this.open_split_for_doc(id, cx);
+            }
+        }
+        this.restoring_session = false;
+        if saved_session.wda_panel_open {
+            this.toggle_wda_view(cx);
+            if let Some(ref wda) = this.wda_view {
+                wda.update(cx, |v, cx| v.maybe_auto_connect(cx));
+            }
+        }
 
         this.start_ui_event_pump(cx);
         this.start_background_services(cx);
@@ -517,6 +643,15 @@ impl WorkspaceView {
             .unwrap_or_else(|| path.to_lossy_string());
 
         cx.global_mut::<AppState>().record_recent_project(path.clone());
+        if !self.restoring_session {
+            let persist_proj = path.clone();
+            cx.global_mut::<AppState>().update_session(|s| {
+                s.last_open_project = Some(persist_proj);
+                s.open_tabs.clear();
+                s.active_tab = None;
+                s.split_tab = None;
+            });
+        }
         self.active_project_kind = kind;
         self.active_profile = profile;
         self.bazel_remote_in_vm = saved_bazel_remote;
@@ -524,8 +659,26 @@ impl WorkspaceView {
         self.documents.clear();
         self.active_doc = None;
         self.editor_view = None;
+        self.split_doc = None;
+        self.split_editor_view = None;
+        self.bazel_targets = if kind == ProjectKind::Bazel {
+            list_bazel_ios_targets(path.as_path())
+        } else {
+            Vec::new()
+        };
+        let theos_sideload = saved_cfg.as_ref().is_some_and(|c| c.theos_sideload);
+        let theos_ipa_name = saved_cfg
+            .as_ref()
+            .and_then(|c| c.theos_target_ipa.as_deref())
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .map(|s| s.to_string_lossy().into_owned());
+        let bazel_target_label = saved_cfg
+            .as_ref()
+            .and_then(|c| c.bazel_target.clone())
+            .map(|t| t.rsplit(':').next().unwrap_or(&t).to_owned());
         self.sync_tab_bar(cx);
         self.sidebar_tree.update(cx, |st, cx| st.set_root(Some(path.clone()), cx));
+        self.refresh_git_status(cx);
 
         // Restart file watcher for the newly opened project.
         if let Some(prev) = self.watcher_cancel.take() {
@@ -575,6 +728,9 @@ impl WorkspaceView {
             tb.active_project_kind = kind;
             tb.active_profile = profile;
             tb.bazel_remote_in_vm = saved_bazel_remote;
+            tb.bazel_target_label = bazel_target_label;
+            tb.theos_sideload = theos_sideload;
+            tb.theos_target_ipa_name = theos_ipa_name;
             cx.notify();
         });
         self.status_bar.update(cx, |sb, cx| {
@@ -618,10 +774,18 @@ impl WorkspaceView {
             cx.notify();
         });
         self.open_project = None;
+        cx.global_mut::<AppState>().update_session(|s| {
+            s.last_open_project = None;
+            s.open_tabs.clear();
+            s.active_tab = None;
+            s.split_tab = None;
+        });
         self.active_project_kind = ProjectKind::Unknown;
         self.documents.clear();
         self.active_doc = None;
         self.editor_view = None;
+        self.split_doc = None;
+        self.split_editor_view = None;
         self.status_bar.update(cx, |sb, cx| {
             sb.cursor_pos = None;
             sb.active_language = None;
@@ -776,6 +940,7 @@ impl WorkspaceView {
             self.editor_view = Some(view);
         }
         self.sync_active_lsp_indicator(cx);
+        self.refresh_active_doc_git_diff(cx);
         self.sync_tab_bar(cx);
         cx.notify();
     }
@@ -791,6 +956,10 @@ impl WorkspaceView {
         };
         if notify_lsp && let Some(ref lsp) = self.lsp {
             lsp.send(LspCmd::DidClose { path: closed_path });
+        }
+        if self.split_doc == Some(id) {
+            self.split_doc = None;
+            self.split_editor_view = None;
         }
         if self.active_doc == Some(id) {
             if let Some(next) = self.documents.get(pos.min(self.documents.len().saturating_sub(1)))
@@ -881,6 +1050,7 @@ impl WorkspaceView {
                 if supports_lsp && let Some(ref lsp) = self.lsp {
                     lsp.send(LspCmd::DidSave { path });
                 }
+                self.refresh_git_status(cx);
                 self.sync_tab_bar(cx);
                 self.toast_host.update(cx, |host, cx| {
                     host.push(
@@ -925,6 +1095,30 @@ impl WorkspaceView {
             })
             .collect();
         let active = self.active_doc;
+        if !self.restoring_session && self.open_project.is_some() {
+            let tab_paths: Vec<HostPath> = self
+                .documents
+                .iter()
+                .map(|d| d.read(cx).path.clone())
+                .collect();
+            let active_path = active.and_then(|id| {
+                self.documents
+                    .iter()
+                    .find(|d| d.read(cx).id == id)
+                    .map(|d| d.read(cx).path.clone())
+            });
+            let split_path = self.split_doc.and_then(|id| {
+                self.documents
+                    .iter()
+                    .find(|d| d.read(cx).id == id)
+                    .map(|d| d.read(cx).path.clone())
+            });
+            cx.global_mut::<AppState>().update_session(|s| {
+                s.open_tabs = tab_paths;
+                s.active_tab = active_path;
+                s.split_tab = split_path;
+            });
+        }
         self.tab_bar.update(cx, |tb, cx| {
             tb.tabs = tabs;
             tb.active = active;
@@ -944,20 +1138,514 @@ impl WorkspaceView {
             .as_ref()
             .map(|idx| idx.collect_all_files(1000))
             .unwrap_or_default();
+        self.open_palette_with_mode(PaletteMode::Files { files }, cx);
+    }
+
+    fn open_project_search_palette(&mut self, cx: &mut Context<Self>) {
+        self.command_palette = None;
+        self.open_palette_with_mode(PaletteMode::ProjectSearch, cx);
+    }
+
+    fn open_symbols_palette(&mut self, cx: &mut Context<Self>) {
+        let Some(active_id) = self.active_doc else {
+            return;
+        };
+        let Some(doc) = self.documents.iter().find(|d| d.read(cx).id == active_id) else {
+            return;
+        };
+        let (path, lang, text) = {
+            let d = doc.read(cx);
+            (d.path.clone(), d.language, d.buffer.full_string())
+        };
+        let symbols = extract_symbols(&text, lang);
+        self.command_palette = None;
+        self.open_palette_with_mode(PaletteMode::Symbols { path, symbols }, cx);
+    }
+
+    fn open_palette_with_mode(&mut self, mode: PaletteMode, cx: &mut Context<Self>) {
         let root = self.open_project.clone();
-        let palette = cx.new(|cx| CommandPaletteView::new(root, files, cx));
+        let palette = cx.new(|cx| CommandPaletteView::with_mode(root, mode, cx));
         let sub = cx.subscribe(&palette, |this, _, ev: &CommandPaletteEvent, cx| match ev {
             CommandPaletteEvent::Dismiss => {
                 this.command_palette = None;
                 cx.notify();
             }
-            CommandPaletteEvent::OpenFile(path) => {
+            CommandPaletteEvent::OpenFile { path, line, column } => {
                 this.command_palette = None;
                 this.open_document(path.clone(), cx);
+                if let Some(target_line) = line {
+                    let pos = lsp_types::Position::new(
+                        target_line.saturating_sub(1),
+                        column.unwrap_or(1).saturating_sub(1),
+                    );
+                    if let Some(ref ev) = this.editor_view {
+                        ev.update(cx, |view, cx| view.jump_to_lsp_position(pos, cx));
+                    }
+                }
             }
         });
         self._subscriptions.push(sub);
         self.command_palette = Some(palette);
+        cx.notify();
+    }
+
+    fn open_log_location(
+        &mut self,
+        raw_path: &str,
+        line: u32,
+        column: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let candidate = std::path::PathBuf::from(raw_path);
+        let full = if candidate.is_absolute() {
+            candidate
+        } else if let Some(ref root) = self.open_project {
+            root.as_path().join(candidate)
+        } else {
+            return;
+        };
+        if !full.is_file() {
+            return;
+        }
+        self.open_document(HostPath(full), cx);
+        let pos = lsp_types::Position::new(
+            line.saturating_sub(1),
+            column.unwrap_or(1).saturating_sub(1),
+        );
+        if let Some(ref ev) = self.editor_view {
+            ev.update(cx, |view, cx| view.jump_to_lsp_position(pos, cx));
+        }
+    }
+
+    fn toggle_split_editor(&mut self, cx: &mut Context<Self>) {
+        if self.split_editor_view.take().is_some() {
+            self.split_doc = None;
+            cx.global_mut::<AppState>()
+                .update_session(|s| s.split_tab = None);
+            cx.notify();
+            return;
+        }
+        let Some(active_id) = self.active_doc else {
+            return;
+        };
+        self.open_split_for_doc(active_id, cx);
+        if !self.restoring_session {
+            let split_path = self
+                .documents
+                .iter()
+                .find(|d| d.read(cx).id == active_id)
+                .map(|d| d.read(cx).path.clone());
+            cx.global_mut::<AppState>()
+                .update_session(|s| s.split_tab = split_path);
+        }
+    }
+
+    fn open_split_for_doc(&mut self, doc_id: DocumentId, cx: &mut Context<Self>) {
+        let Some(doc_entity) = self
+            .documents
+            .iter()
+            .find(|d| d.read(cx).id == doc_id)
+            .cloned()
+        else {
+            return;
+        };
+        let view = cx.new(|cx| EditorView::new(doc_entity, cx));
+        let sub = cx.subscribe(&view, |this, _, event: &EditorViewEvent, cx| match event {
+            EditorViewEvent::DocumentChanged => this.sync_tab_bar(cx),
+            EditorViewEvent::SaveRequested => this.save_active_document(cx),
+            EditorViewEvent::CompletionRequested { path, position } => {
+                this.request_lsp_completion(path.clone(), *position, cx);
+            }
+            EditorViewEvent::HoverRequested { path, position } => {
+                this.request_lsp_hover(path.clone(), *position, cx);
+            }
+            EditorViewEvent::GotoDefinitionRequested { path, position } => {
+                this.request_lsp_goto_def(path.clone(), *position, cx);
+            }
+            EditorViewEvent::FormatRequested { path, tab_size } => {
+                this.request_lsp_format(path.clone(), *tab_size, cx);
+            }
+            EditorViewEvent::DocumentEdited {
+                doc_id,
+                path,
+                version,
+                change,
+                full_text,
+                logos_map,
+            } => this.schedule_lsp_did_change(
+                *doc_id,
+                path.clone(),
+                *version,
+                change.clone(),
+                full_text.clone(),
+                logos_map.clone(),
+                cx,
+            ),
+            EditorViewEvent::CursorMoved { .. } => {}
+        });
+        self._subscriptions.push(sub);
+        self.split_doc = Some(doc_id);
+        self.split_editor_view = Some(view);
+        cx.notify();
+    }
+
+    fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.open_project.clone() else {
+            return;
+        };
+        let (tx, rx) = flume::bounded(1);
+        GlobalTokio::spawn_detached(cx, async move {
+            let status = fetch_repo_status(root.as_path()).await;
+            let _ = tx.try_send(status);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(repo) = rx.recv_async().await {
+                let _ = this.update(cx, |ws, cx| {
+                    let changed = repo.files.len();
+                    ws.git_branch = repo.branch.clone();
+                    ws.git_status = repo.files.clone();
+                    ws.sidebar_tree.update(cx, |st, cx| {
+                        st.set_git_status(repo.files, cx);
+                    });
+                    ws.status_bar.update(cx, |sb, cx| {
+                        sb.git_branch = repo.branch;
+                        sb.git_changed = changed;
+                        cx.notify();
+                    });
+                    ws.refresh_active_doc_git_diff(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_active_doc_git_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.open_project.clone() else {
+            return;
+        };
+        let Some(active_id) = self.active_doc else {
+            return;
+        };
+        let Some(doc) = self
+            .documents
+            .iter()
+            .find(|d| d.read(cx).id == active_id)
+            .cloned()
+        else {
+            return;
+        };
+        let path = doc.read(cx).path.clone();
+        let (tx, rx) = flume::bounded(1);
+        GlobalTokio::spawn_detached(cx, async move {
+            let diff = fetch_file_line_diff(root.as_path(), path.as_path()).await;
+            let _ = tx.try_send(diff);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(diff) = rx.recv_async().await {
+                let _ = this.update(cx, |ws, cx| {
+                    doc.update(cx, |d, _| {
+                        d.git_diff = diff;
+                    });
+                    if let Some(ref ev) = ws.editor_view {
+                        ev.update(cx, |_, cx| cx.notify());
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_git_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.open_project.clone() else {
+            return;
+        };
+        if self.git_modal.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let branch = self.git_branch.clone();
+        let status = self.git_status.clone();
+        let modal = cx.new(|cx| GitModalView::new(root, branch, status, cx));
+        let sub = cx.subscribe(&modal, |this, _, ev: &GitModalEvent, cx| match ev {
+            GitModalEvent::Close => {
+                this.git_modal = None;
+                cx.notify();
+            }
+            GitModalEvent::OpenFile(path) => {
+                this.git_modal = None;
+                this.open_document(path.clone(), cx);
+            }
+            GitModalEvent::RepoChanged => {
+                this.refresh_git_status(cx);
+            }
+            GitModalEvent::Toast(toast) => {
+                this.toast_host.update(cx, |h, cx| h.push(toast.clone(), cx));
+            }
+        });
+        self._subscriptions.push(sub);
+        self.git_modal = Some(modal);
+        cx.notify();
+    }
+
+    fn toggle_wda_view(&mut self, cx: &mut Context<Self>) {
+        if self.wda_view.take().is_some() {
+            self.toolbar.update(cx, |tb, cx| {
+                tb.wda_open = false;
+                cx.notify();
+            });
+            cx.global_mut::<AppState>().update_session(|s| s.wda_panel_open = false);
+            cx.notify();
+            return;
+        }
+        let selected = self.device_picker.read(cx).selected_device().cloned();
+        let dev_id = selected.as_ref().map(|d| d.udid.clone());
+        let dev_name = selected
+            .as_ref()
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| "No device".to_owned());
+        let view = cx.new(|cx| WdaView::new(dev_id, dev_name, cx));
+        let sub = cx.subscribe(&view, |this, _, ev: &WdaViewEvent, cx| match ev {
+            WdaViewEvent::Close => {
+                this.wda_view = None;
+                this.toolbar.update(cx, |tb, cx| {
+                    tb.wda_open = false;
+                    cx.notify();
+                });
+                cx.global_mut::<AppState>().update_session(|s| s.wda_panel_open = false);
+                cx.notify();
+            }
+            WdaViewEvent::PickAndInstallIpa => {
+                this.pick_and_install_ipa_on_device(cx);
+            }
+            WdaViewEvent::Toast(toast) => {
+                this.toast_host.update(cx, |h, cx| h.push(toast.clone(), cx));
+            }
+        });
+        self._subscriptions.push(sub);
+        self.wda_view = Some(view);
+        self.toolbar.update(cx, |tb, cx| {
+            tb.wda_open = true;
+            cx.notify();
+        });
+        cx.global_mut::<AppState>().update_session(|s| s.wda_panel_open = true);
+        cx.notify();
+    }
+
+    fn pick_and_install_ipa_on_device(&mut self, cx: &mut Context<Self>) {
+        let Some(dev) = self.device_picker.read(cx).selected_device().cloned() else {
+            self.toast_host.update(cx, |h, cx| {
+                h.push(
+                    ToastMessage {
+                        id: 0,
+                        kind: ToastKind::Warning,
+                        title: "Select an iPhone first".to_owned(),
+                        detail: None,
+                    },
+                    cx,
+                );
+            });
+            return;
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select .ipa to install".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                let devices = Arc::clone(&cx.global::<AppState>().device_manager);
+                let ui_tx = cx.global::<AppState>().ui_tx.clone();
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let udid = dev.udid.clone();
+                let ipa = HostPath(path);
+                let name = ipa
+                    .as_path()
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "app.ipa".to_owned());
+                GlobalTokio::spawn_detached(cx, async move {
+                    let (ptx, _prx) = flume::bounded(16);
+                    let res = devices.install_ipa(&udid, &ipa, ptx, cancel).await;
+                    let toast = match res {
+                        Ok(()) => ToastMessage {
+                            id: 0,
+                            kind: ToastKind::Success,
+                            title: format!("Installed {name}"),
+                            detail: None,
+                        },
+                        Err(err) => ToastMessage {
+                            id: 0,
+                            kind: ToastKind::Error,
+                            title: "IPA install failed".to_owned(),
+                            detail: Some(err.to_string()),
+                        },
+                    };
+                    let _ = ui_tx.try_send(UiEvent::Toast(toast));
+                });
+                let _ = ws;
+            });
+        })
+        .detach();
+    }
+
+    fn set_theos_sideload(&mut self, sideload: bool, cx: &mut Context<Self>) {
+        if let Some(ref root) = self.open_project {
+            let store = ConfigStore::from_dir(root.clone());
+            let mut cfg = store.load_project(root).unwrap_or_default();
+            cfg.theos_sideload = sideload;
+            let _ = store.save_project(root, &cfg);
+        }
+        self.toolbar.update(cx, |tb, cx| {
+            tb.theos_sideload = sideload;
+            cx.notify();
+        });
+    }
+
+    fn pick_theos_target_ipa(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.open_project.clone() else {
+            return;
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select target .ipa for dylib injection".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                let store = ConfigStore::from_dir(root.clone());
+                let mut cfg = store.load_project(&root).unwrap_or_default();
+                let label = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned());
+                cfg.theos_sideload = true;
+                cfg.theos_target_ipa = Some(path.to_string_lossy().into_owned());
+                let _ = store.save_project(&root, &cfg);
+                ws.toolbar.update(cx, |tb, cx| {
+                    tb.theos_sideload = true;
+                    tb.theos_target_ipa_name = label;
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn cycle_bazel_target(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.open_project.clone() else {
+            return;
+        };
+        if self.bazel_targets.is_empty() {
+            self.bazel_targets = list_bazel_ios_targets(root.as_path());
+        }
+        if self.bazel_targets.is_empty() {
+            self.toast_host.update(cx, |h, cx| {
+                h.push(
+                    ToastMessage {
+                        id: 0,
+                        kind: ToastKind::Info,
+                        title: "No ios_application targets detected".to_owned(),
+                        detail: None,
+                    },
+                    cx,
+                );
+            });
+            return;
+        }
+        let store = ConfigStore::from_dir(root.clone());
+        let mut cfg = store.load_project(&root).unwrap_or_default();
+        let next = match cfg.bazel_target.as_deref() {
+            None => Some(self.bazel_targets[0].clone()),
+            Some(cur) => {
+                let pos = self.bazel_targets.iter().position(|t| t == cur);
+                match pos {
+                    Some(i) if i + 1 < self.bazel_targets.len() => {
+                        Some(self.bazel_targets[i + 1].clone())
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let label = next
+            .as_deref()
+            .map(|t| t.rsplit(':').next().unwrap_or(t).to_owned());
+        cfg.bazel_target = next;
+        let _ = store.save_project(&root, &cfg);
+        self.toolbar.update(cx, |tb, cx| {
+            tb.bazel_target_label = label;
+            cx.notify();
+        });
+    }
+
+    fn open_build_flags_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.open_project.clone() else {
+            return;
+        };
+        let initial = ConfigStore::from_dir(root.clone())
+            .load_project(&root)
+            .map(|c| c.extra_build_args.join(" "))
+            .unwrap_or_default();
+        let input = cx.new(|cx| {
+            TextInput::new(
+                "build-flags-input",
+                initial,
+                "--config=opt --define=FOO=1",
+                cx,
+            )
+            .monospace()
+        });
+        let sub = cx.subscribe(&input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Submitted(_) = ev {
+                this.save_build_flags_modal(cx);
+            }
+        });
+        self._subscriptions.push(sub);
+        self.build_flags_input = Some(input);
+        self.build_flags_modal_open = true;
+        cx.notify();
+    }
+
+    fn save_build_flags_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref root) = self.open_project
+            && let Some(ref input) = self.build_flags_input
+        {
+            let raw = input.read(cx).value().to_owned();
+            let args: Vec<String> = raw
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            let store = ConfigStore::from_dir(root.clone());
+            let mut cfg = store.load_project(root).unwrap_or_default();
+            cfg.extra_build_args = args;
+            let _ = store.save_project(root, &cfg);
+            self.toast_host.update(cx, |h, cx| {
+                h.push(
+                    ToastMessage {
+                        id: 0,
+                        kind: ToastKind::Success,
+                        title: "Saved build args".to_owned(),
+                        detail: None,
+                    },
+                    cx,
+                );
+            });
+        }
+        self.build_flags_modal_open = false;
+        self.build_flags_input = None;
         cx.notify();
     }
 
@@ -1287,6 +1975,7 @@ impl WorkspaceView {
                 }
                 UiEvent::FileTreeChanged(_) => {
                     self.sidebar_tree.update(cx, |st, cx| st.refresh(cx));
+                    self.refresh_git_status(cx);
                 }
                 UiEvent::Toast(toast) => {
                     self.toast_host.update(cx, |host, cx| host.push(toast, cx));
@@ -1308,9 +1997,17 @@ impl WorkspaceView {
             if selected.is_some() {
                 sb.mux_warning = None;
             }
-            sb.selected_device = selected;
+            sb.selected_device = selected.clone();
             cx.notify();
         });
+        if let Some(ref wda) = self.wda_view {
+            let id = selected.as_ref().map(|d| d.udid.clone());
+            let name = selected
+                .as_ref()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "No device".to_owned());
+            wda.update(cx, |view, cx| view.set_device(id, name, cx));
+        }
         self.welcome_view.update(cx, |wv, cx| {
             wv.devices = devices;
             wv.mux_error = mux_error;
@@ -1540,7 +2237,8 @@ impl WorkspaceView {
     }
 
     fn open_signing_modal(&mut self, cx: &mut Context<Self>) {
-        let modal = cx.new(SigningModalView::new);
+        let project_root = self.open_project.clone();
+        let modal = cx.new(|cx| SigningModalView::new(project_root, cx));
         let sub = cx.subscribe(&modal, |this, _, ev: &SigningModalEvent, cx| match ev {
             SigningModalEvent::Close => {
                 this.signing_modal = None;
@@ -1652,6 +2350,33 @@ impl WorkspaceView {
         }
     }
 
+    fn persist_layout_state(&self, win_state: Option<(f32, f32, bool)>, cx: &mut App) {
+        let sb_vis = self.sidebar_visible;
+        let sb_w = self.sidebar_width;
+        let bp_vis = self.bottom_panel_visible;
+        let bp_h = self.bottom_panel_height;
+        let bp_tab = self.bottom_panel.read(cx).active_tab.id().to_owned();
+        let rp_w = self.right_panel_width;
+        let wda_open = self.wda_view.is_some();
+        let resolved_win = win_state.or(self.last_window_bounds);
+        cx.global_mut::<AppState>().update_session(|s| {
+            s.sidebar_visible = sb_vis;
+            s.sidebar_width = sb_w;
+            s.bottom_panel_visible = bp_vis;
+            s.bottom_panel_height = bp_h;
+            s.bottom_panel_tab = bp_tab;
+            s.right_panel_width = rp_w;
+            s.wda_panel_open = wda_open;
+            if let Some((w, h, maximized)) = resolved_win {
+                if !maximized {
+                    s.window_width = Some(w.clamp(800.0, 3840.0));
+                    s.window_height = Some(h.clamp(560.0, 2160.0));
+                }
+                s.window_maximized = maximized;
+            }
+        });
+    }
+
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_visible = !self.sidebar_visible;
         let visible = self.sidebar_visible;
@@ -1660,6 +2385,7 @@ impl WorkspaceView {
             cx.notify();
         });
         self.sync_status_bar_chrome(cx);
+        self.persist_layout_state(None, cx);
         cx.notify();
     }
 
@@ -1828,6 +2554,10 @@ impl WorkspaceView {
         let vm_notice = self.vm_notice.clone();
         let vm_bazel_version = self.vm_bazel_version.clone();
         let license_pending = self.xcode_license_pending;
+        let sdks_catalog = self.vm_sdks_catalog.clone();
+        let sdks_loading = self.vm_sdks_loading;
+        let sdks_error = self.vm_sdks_error.clone();
+        let sdks_installing = self.vm_sdks_installing.clone();
         let detected = self.xcode_xip_path.clone().or_else(|| {
             let dirs = crate::vm::xcode_setup::default_download_dirs();
             crate::vm::xcode_setup::find_downloaded_xcode_xip(&dirs)
@@ -1848,6 +2578,10 @@ impl WorkspaceView {
             v.license_pending = license_pending;
             v.detected_xip = detected_name;
             v.bazel_version = vm_bazel_version;
+            v.sdks_catalog = sdks_catalog;
+            v.sdks_loading = sdks_loading;
+            v.sdks_error = sdks_error;
+            v.sdks_installing = sdks_installing;
             v
         });
         let sub = cx.subscribe(&panel, |this, _, ev: &VmPanelEvent, cx| match ev {
@@ -1875,6 +2609,13 @@ impl WorkspaceView {
             VmPanelEvent::CheckSsh => this.check_vm_ssh(cx),
             VmPanelEvent::PickXcodeXip => this.pick_xcode_xip(cx),
             VmPanelEvent::InstallXcode => this.install_xcode_into_vm(cx),
+            VmPanelEvent::OpenSdks => {
+                if this.vm_alive && !this.vm_sdks_loading {
+                    this.probe_vm_xcode_sdks(cx);
+                }
+            }
+            VmPanelEvent::RefreshSdks => this.probe_vm_xcode_sdks(cx),
+            VmPanelEvent::InstallSdks(ids) => this.install_xcode_components(ids.clone(), cx),
             VmPanelEvent::CopyBazelCommand => this.copy_guest_bazel_command(cx),
             VmPanelEvent::InstallBazel => this.install_bazel_into_vm(cx),
             VmPanelEvent::CreateDiskImage => this.create_vm_disk_image(cx),
@@ -2435,6 +3176,268 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn probe_vm_xcode_sdks(&mut self, cx: &mut Context<Self>) {
+        let (cfg_opt, cfg_dir, cancel) = {
+            let s = cx.global::<AppState>();
+            (
+                s.config.vm.clone(),
+                s.config_dir(),
+                s.cancellations.app_token().child_token(),
+            )
+        };
+        let Some(cfg) = cfg_opt else {
+            return;
+        };
+        if !self.vm_alive || (!cfg.ssh_configured && self.vm_ssh_ok != Some(true)) {
+            let msg = "Start the VM and verify SSH to inspect Xcode SDKs.".to_owned();
+            self.vm_sdks_error = Some(msg.clone());
+            self.vm_sdks_loading = false;
+            if let Some(ref panel) = self.vm_panel {
+                panel.update(cx, |p, cx| {
+                    p.sdks_loading = false;
+                    p.sdks_error = Some(msg);
+                    cx.notify();
+                });
+            }
+            return;
+        }
+        self.vm_sdks_loading = true;
+        self.vm_sdks_error = None;
+        if let Some(ref panel) = self.vm_panel {
+            panel.update(cx, |p, cx| {
+                p.sdks_loading = true;
+                p.sdks_error = None;
+                cx.notify();
+            });
+        }
+        let known_hosts = cfg_dir.join("known_hosts").0;
+        let task = GlobalTokio::spawn(cx, async move {
+            let ssh = crate::vm::ssh_client::SshBuildClient::new(
+                "127.0.0.1",
+                cfg.ssh_host_port,
+                cfg.ssh_user,
+                cfg.ssh_key_host_path,
+                known_hosts,
+            );
+            let res = tokio::time::timeout(
+                Duration::from_secs(15),
+                crate::vm::xcode_setup::probe_xcode_components(&ssh, cancel),
+            )
+            .await;
+            ssh.disconnect().await;
+            match res {
+                Ok(inner) => inner.map_err(|e| e.to_string()),
+                Err(_) => Err("Timed out querying Xcode SDKs in the macOS VM.".to_owned()),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(Ok(catalog)) => {
+                    ws.vm_sdks_catalog = Some(catalog.clone());
+                    ws.vm_sdks_loading = false;
+                    ws.vm_sdks_error = None;
+                    if let Some(ref panel) = ws.vm_panel {
+                        panel.update(cx, |p, cx| p.apply_sdks_catalog(catalog, cx));
+                    }
+                }
+                Ok(Err(err)) => {
+                    ws.vm_sdks_loading = false;
+                    ws.vm_sdks_error = Some(err.clone());
+                    if let Some(ref panel) = ws.vm_panel {
+                        panel.update(cx, |p, cx| {
+                            p.sdks_loading = false;
+                            p.sdks_error = Some(err);
+                            cx.notify();
+                        });
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    ws.vm_sdks_loading = false;
+                    ws.vm_sdks_error = Some(msg.clone());
+                    if let Some(ref panel) = ws.vm_panel {
+                        panel.update(cx, |p, cx| {
+                            p.sdks_loading = false;
+                            p.sdks_error = Some(msg);
+                            cx.notify();
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn install_xcode_components(
+        &mut self,
+        components: Vec<crate::vm::xcode_setup::XcodeComponentId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vm_busy || components.is_empty() {
+            return;
+        }
+        let (cfg_opt, cfg_dir, cancels, ui_tx) = {
+            let s = cx.global::<AppState>();
+            (
+                s.config.vm.clone(),
+                s.config_dir(),
+                Arc::clone(&s.cancellations),
+                s.ui_tx.clone(),
+            )
+        };
+        let Some(cfg) = cfg_opt else {
+            return;
+        };
+        let installing_set: std::collections::HashSet<_> = components.iter().copied().collect();
+        self.vm_sdks_installing = installing_set.clone();
+        self.vm_sdks_error = None;
+        if let Some(ref panel) = self.vm_panel {
+            panel.update(cx, |p, cx| {
+                p.sdks_installing = installing_set;
+                p.sdks_error = None;
+                cx.notify();
+            });
+        }
+        let names = components
+            .iter()
+            .map(|id| id.label())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.set_vm_busy_notice(true, format!("Installing {names}..."), cx);
+        self.bottom_panel_visible = true;
+        self.bottom_panel.update(cx, |bp, cx| {
+            bp.active_tab = BottomTab::VmConsole;
+            cx.notify();
+        });
+
+        let (_, cancel) = cancels.replace_slot(TaskSlot::VmLifecycle);
+        let (prog_tx, prog_rx) = flume::bounded::<String>(64);
+        let (log_tx, log_rx) = flume::bounded::<LogEntry>(2048);
+
+        let batch_ui_tx = ui_tx.clone();
+        let batch_cancel = cancel.clone();
+        GlobalTokio::spawn_detached(cx, async move {
+            run_log_batcher(
+                log_rx,
+                batch_ui_tx,
+                DEFAULT_BATCH_INTERVAL,
+                batch_cancel,
+                |entries, dropped| UiEvent::VmLogBatch { entries, dropped },
+            )
+            .await;
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(msg) = prog_rx.recv_async().await {
+                let alive = this.update(cx, |ws, cx| {
+                    ws.set_vm_notice(msg, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let known_hosts = cfg_dir.join("known_hosts").0;
+        let task = GlobalTokio::spawn(cx, async move {
+            let ssh = crate::vm::ssh_client::SshBuildClient::new(
+                "127.0.0.1",
+                cfg.ssh_host_port,
+                cfg.ssh_user,
+                cfg.ssh_key_host_path,
+                known_hosts,
+            );
+            let res = crate::vm::xcode_setup::install_xcode_components_in_vm(
+                &ssh, &components, prog_tx, log_tx, cancel,
+            )
+            .await;
+            ssh.disconnect().await;
+            res
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.vm_sdks_installing.clear();
+                if let Some(ref panel) = ws.vm_panel {
+                    panel.update(cx, |p, cx| {
+                        p.sdks_installing.clear();
+                        cx.notify();
+                    });
+                }
+                match res {
+                    Ok(Ok(done)) => {
+                        let summary = done
+                            .iter()
+                            .map(|id| id.label())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let msg = format!("Installed: {summary}.");
+                        ws.set_vm_busy_notice(false, msg.clone(), cx);
+                        ws.toast_host.update(cx, |h, cx| {
+                            h.push(
+                                ToastMessage {
+                                    id: 0,
+                                    kind: ToastKind::Success,
+                                    title: "SDKs & components installed".to_owned(),
+                                    detail: Some(msg),
+                                },
+                                cx,
+                            );
+                        });
+                        ws.probe_vm_xcode_sdks(cx);
+                    }
+                    Ok(Err(err)) => {
+                        if matches!(
+                            err,
+                            crate::error::KyoError::Vm {
+                                code: "XCODE_LICENSE_REQUIRED",
+                                ..
+                            }
+                        ) {
+                            ws.set_xcode_license_pending(true, cx);
+                        }
+                        let msg = err.to_string();
+                        ws.vm_sdks_error = Some(msg.clone());
+                        if let Some(ref panel) = ws.vm_panel {
+                            panel.update(cx, |p, cx| {
+                                p.sdks_error = Some(msg.clone());
+                                cx.notify();
+                            });
+                        }
+                        ws.set_vm_busy_notice(false, msg.clone(), cx);
+                        ws.toast_host.update(cx, |h, cx| {
+                            h.push(
+                                ToastMessage {
+                                    id: 0,
+                                    kind: ToastKind::Error,
+                                    title: "SDK install failed".to_owned(),
+                                    detail: Some(msg),
+                                },
+                                cx,
+                            );
+                        });
+                        ws.probe_vm_xcode_sdks(cx);
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        ws.vm_sdks_error = Some(msg.clone());
+                        if let Some(ref panel) = ws.vm_panel {
+                            panel.update(cx, |p, cx| {
+                                p.sdks_error = Some(msg.clone());
+                                cx.notify();
+                            });
+                        }
+                        ws.set_vm_busy_notice(false, msg, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn copy_guest_bazel_command(&mut self, cx: &mut Context<Self>) {
         let spec = crate::vm::bazel_setup::resolve_bazel_spec(self.open_project.as_ref());
         let cmd = crate::vm::bazel_setup::build_guest_bazel_install_command(&spec);
@@ -2861,12 +3864,18 @@ impl WorkspaceView {
         }
     }
 
-    fn should_allow_close(&mut self, cx: &mut Context<Self>) -> bool {
+    fn should_allow_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let win_sz = window.bounds().size;
+        let maximized = window.is_maximized();
+        let state = (f32::from(win_sz.width), f32::from(win_sz.height), maximized);
+        self.last_window_bounds = Some(state);
+        self.persist_layout_state(Some(state), cx);
         if self.force_quit || !self.vm_alive {
             if let Some(sw) = self.settings_window.take() {
                 let _ = sw.update(cx, |_, win, _| win.remove_window());
             }
             cx.global::<AppState>().cancellations.cancel_all();
+            crate::device::airplay::shutdown_all_airplay_processes();
             return true;
         }
         self.quit_confirm_open = true;
@@ -2875,15 +3884,26 @@ impl WorkspaceView {
     }
 
     fn request_quit(&mut self, cx: &mut Context<Self>) {
-        if self.should_allow_close(cx) {
+        self.persist_layout_state(None, cx);
+        if self.force_quit || !self.vm_alive {
+            if let Some(sw) = self.settings_window.take() {
+                let _ = sw.update(cx, |_, win, _| win.remove_window());
+            }
+            cx.global::<AppState>().cancellations.cancel_all();
+            crate::device::airplay::shutdown_all_airplay_processes();
             cx.quit();
+            return;
         }
+        self.quit_confirm_open = true;
+        cx.notify();
     }
 
     fn quit_keeping_vm(&mut self, cx: &mut Context<Self>) {
+        self.persist_layout_state(None, cx);
         self.force_quit = true;
         self.quit_confirm_open = false;
         cx.global::<AppState>().cancellations.cancel_all();
+        crate::device::airplay::shutdown_all_airplay_processes();
         cx.quit();
     }
 
@@ -3668,8 +4688,8 @@ impl WorkspaceView {
                 state.config.xtool_binary.clone(),
                 state.config.theos_path.clone(),
                 state.config.bazel_binary.clone(),
-                state.config.identities.first().cloned(),
-                state.config.profiles.first().cloned(),
+                state.config.selected_identity().cloned(),
+                state.config.selected_profile().cloned(),
             )
         };
 
@@ -3682,6 +4702,16 @@ impl WorkspaceView {
         let kind = detect_project_kind(root.as_path());
         let output_dir = root.join(".kyoide").join("out");
 
+        let (saved_bundle, saved_display) = {
+            let s = cx.global::<AppState>();
+            (
+                s.config.signing_bundle_id_override.clone(),
+                s.config.signing_display_name_override.clone(),
+            )
+        };
+        let saved_proj_cfg = ConfigStore::from_dir(root.clone())
+            .load_project(&root)
+            .ok();
         let (bundle_override, display_override) = self
             .signing_modal
             .as_ref()
@@ -3689,18 +4719,41 @@ impl WorkspaceView {
                 let r = m.read(cx);
                 (r.bundle_id_override(cx), r.display_name_override(cx))
             })
-            .unwrap_or((None, None));
-
+            .unwrap_or_else(|| {
+                (
+                    saved_proj_cfg
+                        .as_ref()
+                        .and_then(|c| c.bundle_id_override.clone())
+                        .or(saved_bundle),
+                    saved_proj_cfg
+                        .as_ref()
+                        .and_then(|c| c.display_name_override.clone())
+                        .or(saved_display),
+                )
+            });
         let theos_mode = (self.active_profile == BuildProfile::Theos).then(|| {
-            TheosDeployMode::JailbrokenDeb {
-                use_rootless_scheme: true,
-                respring_command: Some("sbreload".to_owned()),
+            if let Some(cfg) = saved_proj_cfg.as_ref()
+                && cfg.theos_sideload
+            {
+                let target = cfg
+                    .theos_target_ipa
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_default();
+                TheosDeployMode::JailedSideloadInject {
+                    target_ipa: HostPath(target),
+                    weak_load: cfg.theos_weak_load,
+                    dylib_name_override: None,
+                }
+            } else {
+                TheosDeployMode::JailbrokenDeb {
+                    use_rootless_scheme: saved_proj_cfg
+                        .as_ref()
+                        .is_none_or(|c| c.theos_rootless),
+                    respring_command: Some("sbreload".to_owned()),
+                }
             }
         });
-
-        let saved_proj_cfg = ConfigStore::from_dir(root.clone())
-            .load_project(&root)
-            .ok();
         let req = RunPipelineRequest {
             build: BuildRequest {
                 manifest: ProjectManifest {
@@ -4139,10 +5192,21 @@ impl Render for WorkspaceView {
         if !self.window_close_hooked {
             self.window_close_hooked = true;
             let ws = cx.entity().clone();
-            window.on_window_should_close(cx, move |_window, cx| {
-                ws.update(cx, |this, cx| this.should_allow_close(cx))
+            window.on_window_should_close(cx, move |window, cx| {
+                ws.update(cx, |this, cx| this.should_allow_close(window, cx))
             });
         }
+        // Cache latest geometry in memory so Ctrl+Q and titlebar close save exact size/state.
+        let cur_sz = window.bounds().size;
+        let cur_max = window.is_maximized();
+        let (prev_w, prev_h) = self
+            .last_window_bounds
+            .map_or((f32::from(cur_sz.width), f32::from(cur_sz.height)), |(w, h, _)| (w, h));
+        self.last_window_bounds = Some(if cur_max {
+            (prev_w, prev_h, true)
+        } else {
+            (f32::from(cur_sz.width), f32::from(cur_sz.height), false)
+        });
         let (theme, fonts) = {
             let state = cx.global::<AppState>();
             (state.theme, state.fonts.clone())
@@ -4164,12 +5228,10 @@ impl Render for WorkspaceView {
                 .when(self.sidebar_visible, |el| {
                     el.child(
                         div()
-                            .w(px(theme.sidebar_width))
+                            .w(px(self.sidebar_width))
                             .h_full()
                             .flex_shrink_0()
                             .bg(theme.bg_sidebar)
-                            .border_r_1()
-                            .border_color(theme.border_hairline)
                             .p(px(theme.padding))
                             .flex()
                             .flex_col()
@@ -4232,13 +5294,180 @@ impl Render for WorkspaceView {
                                     .flex_col()
                                     .gap(px(2.0))
                                     .child(div().pb(px(4.0)).child(SectionLabel::new("Environment")))
-                                    .child(Self::capability_row(
-                                        &theme,
-                                        &fonts,
-                                        "zsign",
-                                        if caps.has_zsign { "ready" } else { "missing" },
-                                        caps.has_zsign,
-                                    ))
+                                    .child({
+                                        use crate::config::models::SigningBackend;
+                                        let active_backend =
+                                            cx.global::<AppState>().config.signing_backend;
+                                        let cz_compiled = crate::signing::is_czsign_compiled();
+                                        let effective_backend = if cz_compiled {
+                                            active_backend
+                                        } else {
+                                            SigningBackend::Zsign
+                                        };
+                                        let ready = match effective_backend {
+                                            SigningBackend::Czsign => true,
+                                            SigningBackend::Zsign => caps.has_zsign,
+                                        };
+                                        let dot = if ready {
+                                            theme.success
+                                        } else {
+                                            theme.text_muted
+                                        };
+                                        let hover = theme.bg_hover;
+                                        let has_zsign = caps.has_zsign;
+                                        let pill = if cz_compiled {
+                                            let cz_on = effective_backend == SigningBackend::Czsign;
+                                            let z_on = effective_backend == SigningBackend::Zsign;
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .h(px(22.0))
+                                                .p(px(2.0))
+                                                .gap(px(2.0))
+                                                .rounded(theme.radius_sm())
+                                                .bg(theme.bg_badge)
+                                                .child(
+                                                    div()
+                                                        .id("env-signer-czsign")
+                                                        .h(px(18.0))
+                                                        .px(px(7.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .rounded(px(4.0))
+                                                        .bg(if cz_on {
+                                                            theme.bg_selected.into()
+                                                        } else {
+                                                            gpui::Hsla::transparent_black()
+                                                        })
+                                                        .hover(move |s| s.bg(hover))
+                                                        .font(fonts.ui(FontWeight::MEDIUM))
+                                                        .text_size(px(10.5))
+                                                        .text_color(if cz_on {
+                                                            theme.text_primary
+                                                        } else {
+                                                            theme.text_muted
+                                                        })
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            cx.global_mut::<AppState>()
+                                                                .set_signing_backend(
+                                                                    SigningBackend::Czsign,
+                                                                );
+                                                            this.toast_host.update(cx, |h, cx| {
+                                                                h.push(
+                                                                    ToastMessage {
+                                                                        id: 0,
+                                                                        kind: ToastKind::Info,
+                                                                        title: "Signer: CZsign"
+                                                                            .to_owned(),
+                                                                        detail: Some(
+                                                                            "In-process C++17 bridge"
+                                                                                .to_owned(),
+                                                                        ),
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                            });
+                                                            cx.notify();
+                                                        }))
+                                                        .child("CZsign"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("env-signer-zsign")
+                                                        .h(px(18.0))
+                                                        .px(px(7.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .rounded(px(4.0))
+                                                        .bg(if z_on {
+                                                            theme.bg_selected.into()
+                                                        } else {
+                                                            gpui::Hsla::transparent_black()
+                                                        })
+                                                        .hover(move |s| s.bg(hover))
+                                                        .font(fonts.ui(FontWeight::MEDIUM))
+                                                        .text_size(px(10.5))
+                                                        .text_color(if z_on {
+                                                            if has_zsign {
+                                                                theme.text_primary
+                                                            } else {
+                                                                theme.caution
+                                                            }
+                                                        } else {
+                                                            theme.text_muted
+                                                        })
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.global_mut::<AppState>()
+                                                                    .set_signing_backend(
+                                                                        SigningBackend::Zsign,
+                                                                    );
+                                                                this.toast_host.update(
+                                                                    cx,
+                                                                    |h, cx| {
+                                                                        h.push(
+                                                                            ToastMessage {
+                                                                                id: 0,
+                                                                                kind: if has_zsign {
+                                                                                    ToastKind::Info
+                                                                                } else {
+                                                                                    ToastKind::Warning
+                                                                                },
+                                                                                title: "Signer: zsign"
+                                                                                    .to_owned(),
+                                                                                detail: Some(
+                                                                                    if has_zsign {
+                                                                                        "External zsign CLI"
+                                                                                    } else {
+                                                                                        "zsign binary not found in PATH"
+                                                                                    }
+                                                                                    .to_owned(),
+                                                                                ),
+                                                                            },
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child("zsign"),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .font(fonts.mono(FontWeight::NORMAL))
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(if has_zsign { "ready" } else { "missing" })
+                                                .into_any_element()
+                                        };
+
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .h(px(26.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .child(
+                                                        div().size(px(5.0)).rounded_full().bg(dot),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font(fonts.ui(FontWeight::NORMAL))
+                                                            .text_size(px(12.0))
+                                                            .text_color(theme.text_secondary)
+                                                            .child("Signer"),
+                                                    ),
+                                            )
+                                            .child(pill)
+                                    })
                                     .child(Self::capability_row(
                                         &theme,
                                         &fonts,
@@ -4276,6 +5505,35 @@ impl Render for WorkspaceView {
                                     )),
                             ),
                     )
+                    .child(
+                        div()
+                            .id("resize-sidebar")
+                            .w(px(5.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .cursor_col_resize()
+                            .flex()
+                            .justify_center()
+                            .hover(|s| s.bg(gpui::Hsla::from(theme.accent).opacity(0.28)))
+                            .bg(if self.resize_drag.is_some_and(|(t, _, _)| t == ResizeTarget::Sidebar) {
+                                gpui::Hsla::from(theme.accent).opacity(0.55)
+                            } else {
+                                gpui::Hsla::transparent_black()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    this.resize_drag = Some((
+                                        ResizeTarget::Sidebar,
+                                        f32::from(ev.position.x),
+                                        this.sidebar_width,
+                                    ));
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(div().w(px(1.0)).h_full().bg(theme.border_hairline)),
+                    )
                 })
                 .child(
                     div()
@@ -4286,12 +5544,45 @@ impl Render for WorkspaceView {
                         .overflow_hidden()
                         .child(self.tab_bar.clone())
                         .child(if let Some(ref editor) = self.editor_view {
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .child(editor.clone())
-                                .into_any_element()
+                            if let Some(ref split) = self.split_editor_view {
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(editor.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(1.0))
+                                            .h_full()
+                                            .flex_shrink_0()
+                                            .bg(theme.border_hairline),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(split.clone()),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(editor.clone())
+                                    .into_any_element()
+                            }
                         } else {
                             let hint_row = |label: &'static str, keys: &'static str| {
                                 div()
@@ -4356,7 +5647,46 @@ impl Render for WorkspaceView {
                                 .into_any_element()
                         })
                         .when(self.bottom_panel_visible, |el| {
-                            el.child(self.bottom_panel.clone())
+                            let bp_h = self.bottom_panel_height;
+                            let active = self.resize_drag.is_some_and(|(t, _, _)| t == ResizeTarget::Bottom);
+                            el.child(
+                                div()
+                                    .id("resize-bottom-proj")
+                                    .h(px(5.0))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .cursor_row_resize()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .hover(|s| s.bg(gpui::Hsla::from(theme.accent).opacity(0.28)))
+                                    .bg(if active {
+                                        gpui::Hsla::from(theme.accent).opacity(0.55)
+                                    } else {
+                                        gpui::Hsla::transparent_black()
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            this.resize_drag = Some((
+                                                ResizeTarget::Bottom,
+                                                f32::from(ev.position.y),
+                                                this.bottom_panel_height,
+                                            ));
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(div().h(px(1.0)).w_full().bg(theme.border_strong)),
+                            )
+                            .child(
+                                div()
+                                    .h(px(bp_h))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .child(self.bottom_panel.clone()),
+                            )
                         }),
                 )
                 .into_any_element()
@@ -4369,13 +5699,90 @@ impl Render for WorkspaceView {
                 .overflow_hidden()
                 .child(self.welcome_view.clone())
                 .when(self.welcome_syslog_open && self.bottom_panel_visible, |el| {
-                    el.child(self.bottom_panel.clone())
+                    let bp_h = self.bottom_panel_height;
+                    let active = self.resize_drag.is_some_and(|(t, _, _)| t == ResizeTarget::Bottom);
+                    el.child(
+                        div()
+                            .id("resize-bottom-welcome")
+                            .h(px(5.0))
+                            .w_full()
+                            .flex_shrink_0()
+                            .cursor_row_resize()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .hover(|s| s.bg(gpui::Hsla::from(theme.accent).opacity(0.28)))
+                            .bg(if active {
+                                gpui::Hsla::from(theme.accent).opacity(0.55)
+                            } else {
+                                gpui::Hsla::transparent_black()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    this.resize_drag = Some((
+                                        ResizeTarget::Bottom,
+                                        f32::from(ev.position.y),
+                                        this.bottom_panel_height,
+                                    ));
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(div().h(px(1.0)).w_full().bg(theme.border_strong)),
+                    )
+                    .child(
+                        div()
+                            .h(px(bp_h))
+                            .w_full()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child(self.bottom_panel.clone()),
+                    )
                 })
                 .into_any_element()
         };
 
         div()
             .track_focus(&self.focus_handle)
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                let Some((target, start_pos, start_size)) = this.resize_drag else {
+                    return;
+                };
+                match target {
+                    ResizeTarget::Sidebar => {
+                        let delta = f32::from(ev.position.x) - start_pos;
+                        this.sidebar_width = (start_size + delta).clamp(160.0, 520.0);
+                    }
+                    ResizeTarget::Bottom => {
+                        let delta = start_pos - f32::from(ev.position.y);
+                        this.bottom_panel_height = (start_size + delta).clamp(110.0, 620.0);
+                    }
+                    ResizeTarget::Right => {
+                        let delta = start_pos - f32::from(ev.position.x);
+                        this.right_panel_width = (start_size + delta).clamp(240.0, 820.0);
+                    }
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resize_drag.take().is_some() {
+                        this.persist_layout_state(None, cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resize_drag.take().is_some() {
+                        this.persist_layout_state(None, cx);
+                        cx.notify();
+                    }
+                }),
+            )
             .relative()
             .flex()
             .flex_col()
@@ -4392,6 +5799,7 @@ impl Render for WorkspaceView {
                     this.welcome_syslog_open = true;
                 }
                 this.sync_status_bar_chrome(cx);
+                this.persist_layout_state(None, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
@@ -4447,6 +5855,18 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, _, cx| {
                 this.toggle_command_palette(cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleProjectSearch, _, cx| {
+                this.open_project_search_palette(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleGoToSymbol, _, cx| {
+                this.open_symbols_palette(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenGitModal, _, cx| {
+                this.open_git_modal(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSplitEditor, _, cx| {
+                this.toggle_split_editor(cx);
+            }))
             .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
                 // Keep Escape forwarded to macOS while the embedded VNC screen is open.
                 if this.vnc_view.is_some() {
@@ -4464,7 +5884,14 @@ impl Render for WorkspaceView {
                     cx.notify();
                     return;
                 }
+                if this.build_flags_modal_open {
+                    this.build_flags_modal_open = false;
+                    this.build_flags_input = None;
+                    cx.notify();
+                    return;
+                }
                 if this.command_palette.take().is_some()
+                    || this.git_modal.take().is_some()
                     || this.signing_modal.take().is_some()
                     || this.vm_panel.take().is_some()
                     || this.wsl_wizard.take().is_some()
@@ -4488,7 +5915,88 @@ impl Render for WorkspaceView {
                     .min_h_0()
                     .overflow_hidden()
                     .child(body)
-                    .when_some(self.simulator_view.clone(), |el, sim| el.child(sim)),
+                    .when_some(self.simulator_view.clone(), |el, sim| {
+                        let rw = self.right_panel_width;
+                        let active = self.resize_drag.is_some_and(|(t, _, _)| t == ResizeTarget::Right);
+                        el.child(
+                            div()
+                                .id("resize-right-sim")
+                                .w(px(5.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .cursor_col_resize()
+                                .flex()
+                                .justify_center()
+                                .hover(|s| s.bg(gpui::Hsla::from(theme.accent).opacity(0.28)))
+                                .bg(if active {
+                                    gpui::Hsla::from(theme.accent).opacity(0.55)
+                                } else {
+                                    gpui::Hsla::transparent_black()
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        this.resize_drag = Some((
+                                            ResizeTarget::Right,
+                                            f32::from(ev.position.x),
+                                            this.right_panel_width,
+                                        ));
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(div().w(px(1.0)).h_full().bg(theme.border_hairline)),
+                        )
+                        .child(
+                            div()
+                                .w(px(rw))
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(sim),
+                        )
+                    })
+                    .when_some(self.wda_view.clone(), |el, wda| {
+                        let rw = self.right_panel_width;
+                        let active = self.resize_drag.is_some_and(|(t, _, _)| t == ResizeTarget::Right);
+                        el.child(
+                            div()
+                                .id("resize-right-wda")
+                                .w(px(5.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .cursor_col_resize()
+                                .flex()
+                                .justify_center()
+                                .hover(|s| s.bg(gpui::Hsla::from(theme.accent).opacity(0.28)))
+                                .bg(if active {
+                                    gpui::Hsla::from(theme.accent).opacity(0.55)
+                                } else {
+                                    gpui::Hsla::transparent_black()
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        this.resize_drag = Some((
+                                            ResizeTarget::Right,
+                                            f32::from(ev.position.x),
+                                            this.right_panel_width,
+                                        ));
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(div().w(px(1.0)).h_full().bg(theme.border_hairline)),
+                        )
+                        .child(
+                            div()
+                                .w(px(rw))
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(wda),
+                        )
+                    }),
             )
             .child(self.status_bar.clone())
             .when_some(self.new_project_modal.clone(), |el, modal| {
@@ -4507,6 +6015,83 @@ impl Render for WorkspaceView {
             .when_some(self.vnc_view.clone(), |el, view| el.child(view))
             .when_some(self.wsl_wizard.clone(), |el, modal| el.child(modal))
             .when_some(self.command_palette.clone(), |el, pal| el.child(pal))
+            .when_some(self.git_modal.clone(), |el, modal| el.child(modal))
+            .when(self.build_flags_modal_open, |el| {
+                let ws_cancel = cx.entity().clone();
+                let ws_save = cx.entity().clone();
+                let input = self.build_flags_input.clone();
+                el.child(
+                    div()
+                        .id("build-flags-scrim")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme.bg_scrim)
+                        .child(
+                            div()
+                                .id("build-flags-card")
+                                .occlude()
+                                .flex()
+                                .flex_col()
+                                .w(px(460.0))
+                                .p(px(18.0))
+                                .gap(px(12.0))
+                                .rounded(theme.radius_lg())
+                                .bg(theme.bg_overlay)
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .shadow(theme.shadow_overlay())
+                                .child(
+                                    div()
+                                        .font(fonts.ui(FontWeight::MEDIUM))
+                                        .text_size(px(13.5))
+                                        .text_color(theme.text_primary)
+                                        .child("Extra Build Arguments"),
+                                )
+                                .child(
+                                    div()
+                                        .font(fonts.ui(FontWeight::NORMAL))
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child("Space-separated flags saved to .kyoide/project.toml."),
+                                )
+                                .when_some(input, |card, inp| card.child(inp))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .child(
+                                            crate::ui::components::Button::new("flags-cancel")
+                                                .label("Cancel")
+                                                .on_click(move |_, _, cx| {
+                                                    ws_cancel.update(cx, |ws, cx| {
+                                                        ws.build_flags_modal_open = false;
+                                                        ws.build_flags_input = None;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            crate::ui::components::Button::new("flags-save")
+                                                .label("Save")
+                                                .variant(
+                                                    crate::ui::components::ButtonVariant::Primary,
+                                                )
+                                                .on_click(move |_, _, cx| {
+                                                    ws_save.update(cx, |ws, cx| {
+                                                        ws.save_build_flags_modal(cx);
+                                                    });
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+            })
             .when(self.quit_confirm_open, |el| {
                 let stopping = self.stopping_for_quit;
                 let ws_cancel = cx.entity().clone();

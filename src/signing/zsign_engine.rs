@@ -32,6 +32,12 @@ impl ZsignEngine {
         Self { configured_path }
     }
 
+    pub fn has_configured_override(&self) -> bool {
+        self.configured_path
+            .as_ref()
+            .is_some_and(|p| p.as_path().exists())
+    }
+
     fn resolve_binary(&self) -> KyoResult<std::path::PathBuf> {
         if let Some(p) = &self.configured_path
             && p.as_path().exists()

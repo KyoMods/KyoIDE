@@ -1,12 +1,14 @@
 //! Optional RFB/VNC stream helper for previewing the guest iOS Simulator screen.
-//! Compiled strictly under `--features simulator-vnc` so the default release binary stays lean.
+//! Compiled under `--features simulator-vnc` so the default release binary stays lean.
 
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{KyoError, KyoResult};
+use crate::vm::vnc_client::{VncEvent, VncInput, run_vnc_session};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VncBanner {
@@ -45,4 +47,15 @@ pub async fn probe_vnc_endpoint(host: &str, port: u16) -> KyoResult<VncBanner> {
         endpoint,
         protocol_version: version,
     })
+}
+
+/// Streams live RFB 3.8 frames and forwards pointer/keyboard events to the guest VM VNC server.
+pub async fn stream_vnc_frames(
+    host: String,
+    port: u16,
+    input_rx: flume::Receiver<VncInput>,
+    ev_tx: flume::Sender<VncEvent>,
+    cancel: CancellationToken,
+) {
+    run_vnc_session(host, port, input_rx, ev_tx, cancel).await;
 }

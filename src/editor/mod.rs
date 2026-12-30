@@ -6,5 +6,6 @@ pub mod logos;
 pub mod lsp_sync;
 pub mod selection;
 pub mod state;
+pub mod symbols;
 pub mod syntax;
 pub mod view;

@@ -20,5 +20,9 @@ actions!(
         SaveFile,
         CloseActiveTab,
         ToggleCommandPalette,
+        ToggleProjectSearch,
+        ToggleGoToSymbol,
+        ToggleSplitEditor,
+        OpenGitModal,
     ]
 );

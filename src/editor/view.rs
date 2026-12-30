@@ -649,13 +649,30 @@ impl EditorView {
             }
         }
 
-        if key == "escape" && (self.hover_text.take().is_some() || self.find.open) {
-            self.hover_line = None;
-            self.find.open = false;
-            self.find_focused = false;
-            cx.notify();
-            cx.stop_propagation();
-            return;
+        if key == "escape" {
+            let had_popup = self.hover_text.take().is_some() || self.find.open;
+            if had_popup {
+                self.hover_line = None;
+                self.find.open = false;
+                self.find_focused = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            let collapsed = self.document.update(cx, |doc, _| {
+                if doc.cursors.is_multi() {
+                    doc.cursors.collapse_to_primary();
+                    true
+                } else {
+                    false
+                }
+            });
+            if collapsed {
+                self.emit_cursor_moved(cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
         }
 
         // Font zoom (Zed style: Ctrl+= / Ctrl+- / Ctrl+0)
@@ -741,13 +758,54 @@ impl EditorView {
 
         if mods.control && key.eq_ignore_ascii_case("d") {
             self.document.update(cx, |doc, _| {
-                let pos = doc.cursors.primary().head;
-                let bounds = word_bounds_at(&doc.buffer, pos);
-                doc.cursors.set_primary(Selection {
-                    anchor: bounds.start,
-                    head: bounds.end,
-                });
+                let primary = doc.cursors.primary();
+                if primary.is_empty() {
+                    let bounds = word_bounds_at(&doc.buffer, primary.head);
+                    doc.cursors.set_primary(Selection {
+                        anchor: bounds.start,
+                        head: bounds.end,
+                    });
+                } else {
+                    let needle = doc.buffer.slice_string(primary.range());
+                    if !needle.is_empty() {
+                        let haystack = doc.buffer.full_string();
+                        let last_end = doc
+                            .cursors
+                            .selections()
+                            .iter()
+                            .map(|s| s.range().end)
+                            .max()
+                            .unwrap_or(0);
+                        let existing: Vec<Range<usize>> = doc
+                            .cursors
+                            .selections()
+                            .iter()
+                            .map(|s| s.range())
+                            .collect();
+                        let mut found = haystack[last_end..]
+                            .find(&needle)
+                            .map(|rel| (last_end + rel)..(last_end + rel + needle.len()));
+                        if found.is_none() || existing.iter().any(|r| Some(r) == found.as_ref()) {
+                            let mut search_from = 0usize;
+                            while let Some(rel) = haystack[search_from..].find(&needle) {
+                                let cand = (search_from + rel)..(search_from + rel + needle.len());
+                                if !existing.contains(&cand) {
+                                    found = Some(cand);
+                                    break;
+                                }
+                                search_from += rel + needle.len().max(1);
+                            }
+                        }
+                        if let Some(next_range) = found {
+                            doc.cursors.add_selection(Selection {
+                                anchor: next_range.start,
+                                head: next_range.end,
+                            });
+                        }
+                    }
+                }
             });
+            self.scroll_to_cursor(cx);
             self.emit_cursor_moved(cx);
             cx.notify();
             cx.stop_propagation();
@@ -947,7 +1005,9 @@ impl EditorView {
             };
             match key {
                 "backspace" => {
-                    if !sel.is_empty() {
+                    if doc.cursors.is_multi() {
+                        edit_change = doc.delete_backward_all();
+                    } else if !sel.is_empty() {
                         edit_change = Some(doc.apply_edit(replace_range, ""));
                     } else {
                         let prev = CursorSet::prev_grapheme(&doc.buffer, pos);
@@ -971,7 +1031,9 @@ impl EditorView {
                     }
                 }
                 "delete" => {
-                    if !sel.is_empty() {
+                    if doc.cursors.is_multi() {
+                        edit_change = Some(doc.apply_edit_all(""));
+                    } else if !sel.is_empty() {
                         edit_change = Some(doc.apply_edit(replace_range, ""));
                     } else {
                         let next = CursorSet::next_grapheme(&doc.buffer, pos);
@@ -1002,7 +1064,7 @@ impl EditorView {
                     }
                 }
                 "space" => {
-                    edit_change = Some(doc.apply_edit(replace_range, " "));
+                    edit_change = Some(doc.apply_edit_all(" "));
                 }
                 "left" => {
                     move_to(doc, CursorSet::prev_grapheme(&doc.buffer, pos));
@@ -1086,6 +1148,8 @@ impl EditorView {
                             } else {
                                 edit_change = Some(doc.apply_edit(replace_range, &ch_str));
                             }
+                        } else if doc.cursors.is_multi() {
+                            edit_change = Some(doc.apply_edit_all(&ch_str));
                         } else {
                             edit_change = Some(doc.apply_edit(replace_range, &ch_str));
                         }
@@ -1664,14 +1728,16 @@ impl Render for EditorView {
                             line_count,
                             cx.processor(move |_this, range: Range<usize>, window, cx| {
                                 let doc = doc_entity.read(cx);
+                                let all_sels = doc.cursors.selections();
                                 let primary_sel = doc.cursors.primary();
                                 let caret = primary_sel.head;
-                                let sel_range = primary_sel.range();
                                 let active_line = doc.buffer.byte_to_line(caret);
                                 let default_text: Hsla = theme.text_primary.into();
                                 let danger: Hsla = theme.danger.into();
                                 let caution: Hsla = theme.caution.into();
                                 let info: Hsla = syntax_pal.info.into();
+                                let git_added: Hsla = theme.success.into();
+                                let git_modified: Hsla = theme.accent.into();
                                 let _muted: Hsla = theme.text_muted.into();
 
                                 range
@@ -1854,33 +1920,58 @@ impl Render for EditorView {
                                             }
                                         }
 
-                                        let caret_vis_col = if is_active && focused {
-                                            let raw_col = caret
-                                                .saturating_sub(line_start)
-                                                .min(line_text.len());
-                                            Some(map_byte(&raw_to_vis, raw_col, shaped.len()))
-                                        } else {
-                                            None
-                                        };
-                                        let sel_vis_span = if !primary_sel.is_empty()
-                                            && sel_range.start < line_end_byte
-                                            && sel_range.end > line_start
-                                        {
-                                            let rs = sel_range
-                                                .start
-                                                .saturating_sub(line_start)
-                                                .min(line_text.len());
-                                            let re = sel_range
-                                                .end
-                                                .saturating_sub(line_start)
-                                                .min(line_text.len());
-                                            Some((
-                                                map_byte(&raw_to_vis, rs, shaped.len()),
-                                                map_byte(&raw_to_vis, re, shaped.len()),
-                                            ))
-                                        } else {
-                                            None
-                                        };
+                                        let git_bar_color = doc
+                                            .git_diff
+                                            .get(&(line_idx as u32 + 1))
+                                            .map(|kind| match kind {
+                                                crate::project::git::LineDiffKind::Added => {
+                                                    git_added
+                                                }
+                                                crate::project::git::LineDiffKind::Modified => {
+                                                    git_modified
+                                                }
+                                                crate::project::git::LineDiffKind::Deleted => {
+                                                    danger
+                                                }
+                                            });
+                                        let mut caret_vis_cols: Vec<(usize, bool)> = Vec::new();
+                                        if focused {
+                                            for (si, sel) in all_sels.iter().enumerate() {
+                                                if sel.head >= line_start && sel.head <= line_end_byte
+                                                {
+                                                    let raw_col = sel
+                                                        .head
+                                                        .saturating_sub(line_start)
+                                                        .min(line_text.len());
+                                                    caret_vis_cols.push((
+                                                        map_byte(&raw_to_vis, raw_col, shaped.len()),
+                                                        si == 0,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        let mut sel_vis_spans: Vec<(usize, usize)> = Vec::new();
+                                        for sel in all_sels {
+                                            let sr = sel.range();
+                                            if !sel.is_empty()
+                                                && sr.start < line_end_byte
+                                                && sr.end > line_start
+                                            {
+                                                let rs = sr
+                                                    .start
+                                                    .saturating_sub(line_start)
+                                                    .min(line_text.len());
+                                                let re = sr
+                                                    .end
+                                                    .saturating_sub(line_start)
+                                                    .min(line_text.len());
+                                                let vs = map_byte(&raw_to_vis, rs, shaped.len());
+                                                let ve = map_byte(&raw_to_vis, re, shaped.len());
+                                                if ve > vs {
+                                                    sel_vis_spans.push((vs, ve));
+                                                }
+                                            }
+                                        }
 
                                         let hits_for_paint = Rc::clone(&line_hits);
                                         let hits_for_click = Rc::clone(&line_hits);
@@ -1932,6 +2023,7 @@ impl Render for EditorView {
                                                         })
                                                         .unwrap_or(0);
                                                     let extend = ev.modifiers.shift;
+                                                    let add_cursor = ev.modifiers.alt;
                                                     let clicks = ev.click_count;
                                                     row_entity_doc.update(cx, |d, _| {
                                                         let b = d.buffer.line_to_byte(line_idx);
@@ -1945,7 +2037,11 @@ impl Render for EditorView {
                                                         {
                                                             col -= 1;
                                                         }
-                                                        if clicks >= 3 {
+                                                        if add_cursor && clicks == 1 {
+                                                            d.cursors.add_selection(
+                                                                Selection::caret(b + col),
+                                                            );
+                                                        } else if clicks >= 3 {
                                                             d.cursors.set_primary(Selection {
                                                                 anchor: b,
                                                                 head: b + max_len,
@@ -2034,6 +2130,7 @@ impl Render for EditorView {
                                             })
                                             .child(
                                                 div()
+                                                    .relative()
                                                     .w(px(gutter_width))
                                                     .h_full()
                                                     .pr(px(12.0))
@@ -2044,6 +2141,17 @@ impl Render for EditorView {
                                                     .justify_between()
                                                     .border_r_1()
                                                     .border_color(gutter_rule)
+                                                    .when_some(git_bar_color, |g, col| {
+                                                        g.child(
+                                                            div()
+                                                                .absolute()
+                                                                .left_0()
+                                                                .top_0()
+                                                                .bottom_0()
+                                                                .w(px(2.5))
+                                                                .bg(col),
+                                                        )
+                                                    })
                                                     .child(
                                                         div()
                                                             .size(px(6.0))
@@ -2124,10 +2232,8 @@ impl Render for EditorView {
                                                                         },
                                                                     ));
                                                                 }
-                                                                // Selection highlight.
-                                                                if let Some((vs, ve)) = sel_vis_span
-                                                                    && ve > vs
-                                                                {
+                                                                // Selection highlights (primary + multi-cursor).
+                                                                for (vs, ve) in sel_vis_spans {
                                                                     let sx = origin.x
                                                                         + shaped_for_paint
                                                                             .x_for_index(vs);
@@ -2225,12 +2331,17 @@ impl Render for EditorView {
                                                                         cx,
                                                                     );
                                                                 }
-                                                                if let Some(vis_col) = caret_vis_col {
+                                                                for (vis_col, is_primary) in
+                                                                    caret_vis_cols
+                                                                {
                                                                     let cx_pos = origin.x
                                                                         + shaped_for_paint
                                                                             .x_for_index(vis_col);
                                                                     let caret_bounds = Bounds::new(
-                                                                        point(cx_pos, origin.y + px(2.5)),
+                                                                        point(
+                                                                            cx_pos,
+                                                                            origin.y + px(2.5),
+                                                                        ),
                                                                         size(
                                                                             px(2.0),
                                                                             px(line_height - 5.0),
@@ -2240,8 +2351,12 @@ impl Render for EditorView {
                                                                         caret_bounds,
                                                                         caret_color,
                                                                     ));
-                                                                    *caret_cell.borrow_mut() =
-                                                                        Some((cx_pos, origin.y));
+                                                                    if is_primary {
+                                                                        *caret_cell.borrow_mut() =
+                                                                            Some((
+                                                                                cx_pos, origin.y,
+                                                                            ));
+                                                                    }
                                                                 }
                                                                 hits_for_paint.borrow_mut().insert(
                                                                     line_idx,

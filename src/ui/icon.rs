@@ -4,6 +4,7 @@ use gpui::{Hsla, IntoElement, Styled, px, svg};
 pub enum Icon {
     Activity,
     AltArrowDown,
+    Camera,
     Check,
     ChevronLeft,
     ChevronRight,
@@ -13,7 +14,9 @@ pub enum Icon {
     File,
     Folder,
     FolderOpen,
+    Home,
     Layers,
+    Lock,
     Magnifier,
     Minus,
     PanelBottom,
@@ -27,6 +30,10 @@ pub enum Icon {
     Stop,
     Terminal,
     Trash,
+    Usb,
+    Volume,
+    VolumeMute,
+    Wifi,
 }
 
 impl Icon {
@@ -34,6 +41,7 @@ impl Icon {
         match self {
             Icon::Activity => "icons/activity.svg",
             Icon::AltArrowDown => "icons/alt-arrow-down.svg",
+            Icon::Camera => "icons/camera.svg",
             Icon::Check => "icons/check.svg",
             Icon::ChevronLeft => "icons/chevron-left.svg",
             Icon::ChevronRight => "icons/chevron-right.svg",
@@ -43,7 +51,9 @@ impl Icon {
             Icon::File => "icons/file.svg",
             Icon::Folder => "icons/folder.svg",
             Icon::FolderOpen => "icons/folder-open.svg",
+            Icon::Home => "icons/home.svg",
             Icon::Layers => "icons/layers.svg",
+            Icon::Lock => "icons/lock.svg",
             Icon::Magnifier => "icons/magnifier.svg",
             Icon::Minus => "icons/minus.svg",
             Icon::PanelBottom => "icons/panel-bottom.svg",
@@ -57,6 +67,10 @@ impl Icon {
             Icon::Stop => "icons/stop.svg",
             Icon::Terminal => "icons/terminal.svg",
             Icon::Trash => "icons/trash.svg",
+            Icon::Usb => "icons/usb.svg",
+            Icon::Volume => "icons/volume.svg",
+            Icon::VolumeMute => "icons/volume-mute.svg",
+            Icon::Wifi => "icons/wifi.svg",
         }
     }
 }

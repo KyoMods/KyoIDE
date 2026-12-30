@@ -1215,13 +1215,130 @@ impl SettingsModalView {
             .into_any_element()
     }
 
-    fn render_vm(&self, theme: Theme, fonts: &Fonts, cfg: &AppConfig) -> gpui::AnyElement {
+    fn render_vm(
+        &self,
+        theme: Theme,
+        fonts: &Fonts,
+        cfg: &AppConfig,
+        entity_for_vm_port: Entity<Self>,
+    ) -> gpui::AnyElement {
         let tx = self.events_tx.clone();
         let has_installer = cfg
             .vm
             .as_ref()
             .and_then(|v| v.installer_image_path.as_deref())
             .is_some_and(|p| std::path::Path::new(p).is_file());
+
+        let vnc_port = cfg.vm.as_ref().and_then(|v| v.vnc_port);
+        let ent_vnc_off = entity_for_vm_port.clone();
+        let ent_vnc_5900 = entity_for_vm_port.clone();
+        let ent_vnc_5901 = entity_for_vm_port;
+        let vnc_pills = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .id("set-vm-vnc-off")
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .bg(if vnc_port.is_none() {
+                        theme.bg_selected
+                    } else {
+                        theme.bg_badge
+                    })
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .font(fonts.tabular(FontWeight::MEDIUM))
+                    .text_size(px(11.0))
+                    .text_color(if vnc_port.is_none() {
+                        theme.text_primary
+                    } else {
+                        theme.text_muted
+                    })
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        ent_vnc_off.update(cx, |_, cx| {
+                            let s = cx.global_mut::<AppState>();
+                            if let Some(ref mut vm) = s.config.vm {
+                                vm.vnc_port = None;
+                                s.persist_config();
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child("Off"),
+            )
+            .child(
+                div()
+                    .id("set-vm-vnc-5900")
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .bg(if vnc_port == Some(5900) {
+                        theme.bg_selected
+                    } else {
+                        theme.bg_badge
+                    })
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .font(fonts.tabular(FontWeight::MEDIUM))
+                    .text_size(px(11.0))
+                    .text_color(if vnc_port == Some(5900) {
+                        theme.text_primary
+                    } else {
+                        theme.text_muted
+                    })
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        ent_vnc_5900.update(cx, |_, cx| {
+                            let s = cx.global_mut::<AppState>();
+                            if let Some(ref mut vm) = s.config.vm {
+                                vm.vnc_port = Some(5900);
+                                s.persist_config();
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(":5900"),
+            )
+            .child(
+                div()
+                    .id("set-vm-vnc-5901")
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.0))
+                    .bg(if vnc_port == Some(5901) {
+                        theme.bg_selected
+                    } else {
+                        theme.bg_badge
+                    })
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .font(fonts.tabular(FontWeight::MEDIUM))
+                    .text_size(px(11.0))
+                    .text_color(if vnc_port == Some(5901) {
+                        theme.text_primary
+                    } else {
+                        theme.text_muted
+                    })
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        ent_vnc_5901.update(cx, |_, cx| {
+                            let s = cx.global_mut::<AppState>();
+                            if let Some(ref mut vm) = s.config.vm {
+                                vm.vnc_port = Some(5901);
+                                s.persist_config();
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(":5901"),
+            );
 
         div()
             .flex()
@@ -1242,6 +1359,13 @@ impl SettingsModalView {
                     .as_ref()
                     .and_then(|v| v.installer_image_path.clone())
                     .unwrap_or_else(|| "Not set".to_owned()),
+            ))
+            .child(zed_row(
+                "VNC port",
+                "Expose QEMU framebuffer on localhost for embedded screen and Simulator VNC.",
+                theme,
+                fonts,
+                vnc_pills,
             ))
             .child(zed_row(
                 "Maintenance",
@@ -1325,13 +1449,13 @@ impl SettingsModalView {
             out.push(self.render_editor(theme, fonts, cfg, entity.clone()));
         }
         if matches_query(query, "lsp language builtin sourcekit clangd rust analyzer starpls python typescript go zig lua") {
-            out.push(self.render_languages(theme, fonts, cfg, entity));
+            out.push(self.render_languages(theme, fonts, cfg, entity.clone()));
         }
         if matches_query(query, "toolchain zsign xtool theos bazel wsl") {
             out.push(self.render_toolchains(fonts, cfg));
         }
-        if matches_query(query, "vm anathema qemu kvm firmware installer ssh macos") {
-            out.push(self.render_vm(theme, fonts, cfg));
+        if matches_query(query, "vm anathema qemu kvm firmware installer ssh macos vnc port") {
+            out.push(self.render_vm(theme, fonts, cfg, entity));
         }
         if matches_query(query, "mcp server json stdio") {
             out.push(self.render_mcp(theme, fonts));
@@ -1450,7 +1574,7 @@ impl Render for SettingsModalView {
                     self.render_languages(theme, &fonts, &cfg, entity.clone())
                 }
                 SettingsSection::Toolchains => self.render_toolchains(&fonts, &cfg),
-                SettingsSection::AnathemaVm => self.render_vm(theme, &fonts, &cfg),
+                SettingsSection::AnathemaVm => self.render_vm(theme, &fonts, &cfg, entity.clone()),
                 SettingsSection::Mcp => self.render_mcp(theme, &fonts),
             }
         };

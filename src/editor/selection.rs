@@ -50,9 +50,74 @@ impl CursorSet {
         self.selections[0]
     }
 
+    pub fn selections(&self) -> &[Selection] {
+        &self.selections
+    }
+
+    pub fn is_multi(&self) -> bool {
+        self.selections.len() > 1
+    }
+
     pub fn set_primary(&mut self, sel: Selection) {
         self.selections.clear();
         self.selections.push(sel);
+    }
+
+    pub fn set_selections(&mut self, sels: SmallVec<[Selection; 4]>) {
+        if sels.is_empty() {
+            self.set_caret(0);
+            return;
+        }
+        self.selections = sels;
+        self.merge_overlapping();
+    }
+
+    pub fn add_selection(&mut self, sel: Selection) {
+        self.selections.push(sel);
+        self.merge_overlapping();
+    }
+
+    pub fn collapse_to_primary(&mut self) {
+        let p = self.selections[0];
+        self.set_primary(p);
+    }
+
+    /// Sorts selections by start offset and merges overlapping ranges (preserving identical carets once).
+    pub fn merge_overlapping(&mut self) {
+        if self.selections.len() <= 1 {
+            return;
+        }
+        self.selections.sort_by_key(|s| (s.range().start, s.range().end));
+        let mut merged: SmallVec<[Selection; 4]> = SmallVec::with_capacity(self.selections.len());
+        for sel in self.selections.drain(..) {
+            if let Some(prev) = merged.last_mut() {
+                let pr = prev.range();
+                let sr = sel.range();
+                let overlaps = if prev.is_empty() && sel.is_empty() {
+                    pr.start == sr.start
+                } else {
+                    sr.start < pr.end
+                };
+                if overlaps {
+                    let start = pr.start.min(sr.start);
+                    let end = pr.end.max(sr.end);
+                    *prev = if sel.anchor <= sel.head {
+                        Selection {
+                            anchor: start,
+                            head: end,
+                        }
+                    } else {
+                        Selection {
+                            anchor: end,
+                            head: start,
+                        }
+                    };
+                    continue;
+                }
+            }
+            merged.push(sel);
+        }
+        self.selections = merged;
     }
 
     pub fn set_caret(&mut self, byte_pos: usize) {

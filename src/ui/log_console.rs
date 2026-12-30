@@ -5,20 +5,94 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, ShapedLine,
-    SharedString, StatefulInteractiveElement, Styled, TextAlign, TextRun, UniformListScrollHandle,
-    Window, canvas, div, fill, point, px, size, uniform_list,
+    AppContext, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, ShapedLine,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, TextAlign, TextRun,
+    UniformListScrollHandle, Window, canvas, div, fill, point, px, size, uniform_list,
 };
 
 use crate::app::app_state::AppState;
 use crate::runtime::build_log_file::{BuildProgress, parse_build_progress};
 use crate::runtime::log_buffer::LogRingBuffer;
 use crate::types::{LogEntry, LogLevel};
+use crate::ui::icon::{Icon, icon};
+use crate::ui::text_input::{TextInput, TextInputEvent};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogConsoleEvent {
     ToggleWatchFile,
+    OpenLocation {
+        path: String,
+        line: u32,
+        column: Option<u32>,
+    },
+}
+
+/// Detects a compiler/Bazel file location token (`path/to/File.swift:42:10` or `File.m:12`)
+/// inside a log line and returns `(byte_range_in_line, path, line, column)`.
+pub fn find_file_location(line: &str) -> Option<(std::ops::Range<usize>, String, u32, Option<u32>)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' && i > 0 {
+            let line_start = i + 1;
+            let mut j = line_start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > line_start {
+                let Ok(line_num) = line[line_start..j].parse::<u32>() else {
+                    i = j;
+                    continue;
+                };
+                if line_num == 0 {
+                    i = j;
+                    continue;
+                }
+                let mut end = j;
+                let mut col = None;
+                if j < bytes.len() && bytes[j] == b':' {
+                    let cs = j + 1;
+                    let mut ce = cs;
+                    while ce < bytes.len() && bytes[ce].is_ascii_digit() {
+                        ce += 1;
+                    }
+                    if ce > cs
+                        && let Ok(c) = line[cs..ce].parse::<u32>()
+                    {
+                        col = Some(c);
+                        end = ce;
+                    }
+                }
+                // Walk back to start of path token.
+                let mut p_start = i;
+                while p_start > 0 {
+                    let b = bytes[p_start - 1];
+                    if b.is_ascii_alphanumeric()
+                        || matches!(b, b'/' | b'\\' | b'.' | b'_' | b'-' | b'+')
+                    {
+                        p_start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let path = &line[p_start..i];
+                let after_scheme = line[..p_start].ends_with("://");
+                let followed_by_slash = bytes.get(end) == Some(&b'/');
+                let has_ext = path
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|f| f.contains('.') && !f.starts_with('.') && f.len() > 2);
+                if has_ext && !after_scheme && !followed_by_slash && !path.contains("://") {
+                    return Some((p_start..end, path.to_owned(), line_num, col));
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -69,8 +143,15 @@ pub struct LogConsoleView {
     watch_label: Option<String>,
     watch_enabled: bool,
     progress: Option<BuildProgress>,
+    search_open: bool,
+    search_input: Entity<TextInput>,
+    search_query: String,
+    search_matches: Vec<usize>,
+    search_cursor: usize,
+    search_needs_focus: bool,
     line_hits: Rc<RefCell<HashMap<usize, LineShapeInfo>>>,
     scroll_handle: UniformListScrollHandle,
+    _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<LogConsoleEvent> for LogConsoleView {}
@@ -83,6 +164,26 @@ impl Focusable for LogConsoleView {
 
 impl LogConsoleView {
     pub fn new(id: &'static str, cx: &mut Context<Self>) -> Self {
+        let search_input = cx.new(|cx| {
+            TextInput::new("log-search-input", "", "Filter / find in logs…", cx)
+                .with_icon(Icon::Magnifier)
+        });
+        let sub = cx.subscribe(&search_input, |this, _, ev: &TextInputEvent, cx| match ev {
+            TextInputEvent::Changed(q) => {
+                this.search_query = q.trim().to_lowercase();
+                this.recompute_search_matches();
+                if let Some(&row) = this.search_matches.first() {
+                    this.search_cursor = 0;
+                    this.auto_scroll = false;
+                    this.scroll_handle
+                        .scroll_to_item(row, gpui::ScrollStrategy::Center);
+                }
+                cx.notify();
+            }
+            TextInputEvent::Submitted(_) => {
+                this.jump_search_match(1, cx);
+            }
+        });
         Self {
             id,
             focus_handle: cx.focus_handle(),
@@ -98,9 +199,50 @@ impl LogConsoleView {
             watch_label: None,
             watch_enabled: false,
             progress: None,
+            search_open: false,
+            search_input,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_cursor: 0,
+            search_needs_focus: false,
             line_hits: Rc::new(RefCell::new(HashMap::new())),
             scroll_handle: UniformListScrollHandle::new(),
+            _subs: vec![sub],
         }
+    }
+
+    fn recompute_search_matches(&mut self) {
+        self.search_matches.clear();
+        if self.search_query.is_empty() {
+            return;
+        }
+        for (idx, entry) in self.buffer.iter().enumerate() {
+            if entry.message.to_lowercase().contains(&self.search_query)
+                || entry
+                    .process
+                    .as_deref()
+                    .is_some_and(|p| p.to_lowercase().contains(&self.search_query))
+            {
+                self.search_matches.push(idx);
+            }
+        }
+        if self.search_cursor >= self.search_matches.len() {
+            self.search_cursor = 0;
+        }
+    }
+
+    fn jump_search_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len() as isize;
+        self.search_cursor = ((self.search_cursor as isize + delta).rem_euclid(len)) as usize;
+        if let Some(&row) = self.search_matches.get(self.search_cursor) {
+            self.auto_scroll = false;
+            self.scroll_handle
+                .scroll_to_item(row, gpui::ScrollStrategy::Center);
+        }
+        cx.notify();
     }
 
     pub fn set_watch_target(&mut self, label: Option<String>, cx: &mut Context<Self>) {
@@ -154,6 +296,9 @@ impl LogConsoleView {
             self.buffer.record_dropped(dropped);
         }
         self.adjust_selection_for_eviction();
+        if !self.search_query.is_empty() {
+            self.recompute_search_matches();
+        }
         if self.auto_scroll && !self.dragging_selection && !self.buffer.is_empty() {
             self.scroll_handle
                 .scroll_to_item(self.buffer.len() - 1, gpui::ScrollStrategy::Bottom);
@@ -165,6 +310,9 @@ impl LogConsoleView {
         let next_seq = self.buffer.len() as u64 + self.buffer.evicted_count() + 1;
         self.buffer.push_system(next_seq, level, msg);
         self.adjust_selection_for_eviction();
+        if !self.search_query.is_empty() {
+            self.recompute_search_matches();
+        }
         if self.auto_scroll && !self.dragging_selection && !self.buffer.is_empty() {
             self.scroll_handle
                 .scroll_to_item(self.buffer.len() - 1, gpui::ScrollStrategy::Bottom);
@@ -178,6 +326,8 @@ impl LogConsoleView {
         self.selection = None;
         self.dragging_selection = false;
         self.progress = None;
+        self.search_matches.clear();
+        self.search_cursor = 0;
         self.line_hits.borrow_mut().clear();
         cx.notify();
     }
@@ -356,10 +506,82 @@ impl LogConsoleView {
         });
         cx.notify();
     }
+
+    fn find_query_byte_range(haystack: &str, needle_lower: &str) -> Option<(usize, usize)> {
+        if needle_lower.is_empty() {
+            return None;
+        }
+        let hay_lower = haystack.to_lowercase();
+        let start = hay_lower.find(needle_lower)?;
+        if haystack.is_char_boundary(start)
+            && haystack.is_char_boundary(start + needle_lower.len())
+        {
+            return Some((start, start + needle_lower.len()));
+        }
+        None
+    }
+
+    fn build_msg_runs(
+        msg_len: usize,
+        mono: &gpui::Font,
+        base_color: Hsla,
+        accent_color: Hsla,
+        loc_range: Option<&std::ops::Range<usize>>,
+    ) -> Vec<TextRun> {
+        let Some(r) = loc_range.filter(|r| r.start < r.end && r.end <= msg_len) else {
+            return vec![TextRun {
+                len: msg_len,
+                font: mono.clone(),
+                color: base_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+        };
+        let mut runs = Vec::with_capacity(3);
+        if r.start > 0 {
+            runs.push(TextRun {
+                len: r.start,
+                font: mono.clone(),
+                color: base_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        runs.push(TextRun {
+            len: r.end - r.start,
+            font: mono.clone(),
+            color: accent_color,
+            background_color: None,
+            underline: Some(gpui::UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(accent_color.opacity(0.75)),
+                wavy: false,
+            }),
+            strikethrough: None,
+        });
+        if r.end < msg_len {
+            runs.push(TextRun {
+                len: msg_len - r.end,
+                font: mono.clone(),
+                color: base_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        runs
+    }
 }
 
 impl Render for LogConsoleView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.search_needs_focus {
+            self.search_needs_focus = false;
+            let fh = self.search_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
         let (theme, fonts) = {
             let state = cx.global::<AppState>();
             (state.theme, state.fonts.clone())
@@ -370,6 +592,19 @@ impl Render for LogConsoleView {
         let list_id = self.id;
         let has_selection = self.selection.is_some_and(|s| !s.is_empty());
         let selection = self.selection;
+        let search_open = self.search_open;
+        let search_query = self.search_query.clone();
+        let current_match_row = self.search_matches.get(self.search_cursor).copied();
+        let match_count = self.search_matches.len();
+        let match_pos_label = if search_query.is_empty() {
+            String::new()
+        } else if match_count == 0 {
+            "0/0".to_owned()
+        } else {
+            format!("{}/{}", self.search_cursor + 1, match_count)
+        };
+        let match_set: std::collections::HashSet<usize> =
+            self.search_matches.iter().copied().collect();
         let stats = if dropped > 0 {
             format!("{len} lines  {dropped} dropped")
         } else {
@@ -389,6 +624,12 @@ impl Render for LogConsoleView {
                 let mods = ev.keystroke.modifiers;
                 let cmd = mods.control || mods.platform;
                 match (cmd, ev.keystroke.key.as_str()) {
+                    (true, "f") => {
+                        this.search_open = true;
+                        this.search_needs_focus = true;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
                     (true, "c") => {
                         if this.selection.is_some_and(|s| !s.is_empty()) {
                             this.copy_selected(cx);
@@ -400,7 +641,14 @@ impl Render for LogConsoleView {
                         cx.stop_propagation();
                     }
                     (false, "escape") => {
-                        if this.selection.take().is_some() {
+                        if this.search_open {
+                            this.search_open = false;
+                            this.search_query.clear();
+                            this.search_matches.clear();
+                            this.search_cursor = 0;
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if this.selection.take().is_some() {
                             this.dragging_selection = false;
                             cx.notify();
                             cx.stop_propagation();
@@ -510,6 +758,41 @@ impl Render for LogConsoleView {
                                 })
                                 .child(
                                     div()
+                                        .id((list_id, 7usize))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(if search_open {
+                                            Hsla::from(theme.bg_selected)
+                                        } else {
+                                            Hsla::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
+                                        .text_color(if search_open {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_secondary
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.search_open = !this.search_open;
+                                            if this.search_open {
+                                                this.search_needs_focus = true;
+                                            } else {
+                                                this.search_query.clear();
+                                                this.search_matches.clear();
+                                                this.search_cursor = 0;
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::Magnifier, 11.0, theme.text_muted))
+                                        .child("Find"),
+                                )
+                                .child(
+                                    div()
                                         .id((list_id, 5usize))
                                         .px(px(6.0))
                                         .py(px(2.0))
@@ -592,6 +875,86 @@ impl Render for LogConsoleView {
                         ),
                 )
             })
+            .when(search_open, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .h(px(34.0))
+                        .px(px(12.0))
+                        .bg(theme.bg_sidebar)
+                        .border_b_1()
+                        .border_color(theme.border_hairline)
+                        .child(div().w(px(260.0)).child(self.search_input.clone()))
+                        .when(!match_pos_label.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .font(fonts.tabular(FontWeight::NORMAL))
+                                    .text_size(px(11.0))
+                                    .text_color(if match_count == 0 {
+                                        theme.danger
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .child(match_pos_label.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id((list_id, 8usize))
+                                .size(px(22.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.jump_search_match(-1, cx);
+                                }))
+                                .child("↑"),
+                        )
+                        .child(
+                            div()
+                                .id((list_id, 9usize))
+                                .size(px(22.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.jump_search_match(1, cx);
+                                }))
+                                .child("↓"),
+                        )
+                        .child(
+                            div()
+                                .id((list_id, 10usize))
+                                .size(px(22.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_open = false;
+                                    this.search_query.clear();
+                                    this.search_matches.clear();
+                                    this.search_cursor = 0;
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::Close, 11.0, theme.text_muted)),
+                        ),
+                )
+            })
             .when_some(self.progress.clone(), |el, prog| {
                 let pct = prog.fraction();
                 let counts = prog.short_status();
@@ -656,8 +1019,13 @@ impl Render for LogConsoleView {
                         let theme = state.theme;
                         let mono = state.fonts.mono(FontWeight::NORMAL);
                         let sel_bg: Hsla = Hsla::from(theme.accent).opacity(0.24);
+                        let match_bg: Hsla = Hsla::from(theme.caution).opacity(0.26);
+                        let active_match_bg: Hsla = Hsla::from(theme.caution).opacity(0.45);
+                        let match_row_tint: Hsla = Hsla::from(theme.caution).opacity(0.08);
                         let row_sel_bg: Hsla = Hsla::from(theme.bg_selected).opacity(0.55);
                         let msg_color: Hsla = theme.text_primary.into();
+                        let loc_accent: Hsla = theme.accent.into();
+                        let search_q = search_query.clone();
                         let focus_handle = this.focus_handle.clone();
                         let ent_down = cx.entity().clone();
                         let ent_move = cx.entity().clone();
@@ -700,18 +1068,30 @@ impl Render for LogConsoleView {
                                     (false, None)
                                 };
 
-                                let runs = [TextRun {
-                                    len: msg_len,
-                                    font: mono.clone(),
-                                    color: if dimmed {
+                                let is_search_match = match_set.contains(&row_idx);
+                                let is_current_match = current_match_row == Some(row_idx);
+                                let query_span = if is_search_match {
+                                    Self::find_query_byte_range(&msg_text, &search_q)
+                                } else {
+                                    None
+                                };
+                                let file_loc = find_file_location(&msg_text);
+                                let loc_range = file_loc.as_ref().map(|(r, _, _, _)| r.clone());
+                                let runs = Self::build_msg_runs(
+                                    msg_len,
+                                    &mono,
+                                    if dimmed {
                                         msg_color.opacity(0.4)
                                     } else {
                                         msg_color
                                     },
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                }];
+                                    if dimmed {
+                                        loc_accent.opacity(0.45)
+                                    } else {
+                                        loc_accent
+                                    },
+                                    loc_range.as_ref(),
+                                );
                                 let shaped = window.text_system().shape_line(
                                     SharedString::from(msg_text.clone()),
                                     px(11.5),
@@ -726,6 +1106,7 @@ impl Render for LogConsoleView {
                                 let ed_down = ent_down.clone();
                                 let ed_move = ent_move.clone();
                                 let msg_for_clicks = msg_text;
+                                let loc_for_click = file_loc;
 
                                 div()
                                     .id((list_id, 10_000usize + row_idx))
@@ -739,6 +1120,10 @@ impl Render for LogConsoleView {
                                     .text_size(px(11.5))
                                     .bg(if row_tinted {
                                         row_sel_bg
+                                    } else if is_current_match {
+                                        match_row_tint.opacity(1.6)
+                                    } else if is_search_match {
+                                        match_row_tint
                                     } else {
                                         Hsla::transparent_black()
                                     })
@@ -761,7 +1146,26 @@ impl Render for LogConsoleView {
                                             .unwrap_or(0);
                                         let clicks = ev.click_count;
                                         let extend = ev.modifiers.shift;
+                                        let clicked_loc = if clicks == 1 && !extend {
+                                            loc_for_click.as_ref().and_then(
+                                                |(range, path, line, column)| {
+                                                    (col >= range.start && col <= range.end).then(
+                                                        || (path.clone(), *line, *column),
+                                                    )
+                                                },
+                                            )
+                                        } else {
+                                            None
+                                        };
                                         ed_down.update(cx, |view, cx| {
+                                            if let Some((path, line, column)) = clicked_loc {
+                                                cx.emit(LogConsoleEvent::OpenLocation {
+                                                    path,
+                                                    line,
+                                                    column,
+                                                });
+                                                return;
+                                            }
                                             let clamped =
                                                 Self::clamp_col(&msg_for_clicks, col);
                                             if clicks >= 3 {
@@ -870,6 +1274,26 @@ impl Render for LogConsoleView {
                                                 |bounds, _, _| bounds,
                                                 move |bounds: Bounds<Pixels>, _, window, cx| {
                                                     let origin = bounds.origin;
+                                                    if let Some((qs, qe)) = query_span {
+                                                        let sx =
+                                                            origin.x + shaped.x_for_index(qs);
+                                                        let ex =
+                                                            origin.x + shaped.x_for_index(qe);
+                                                        window.paint_quad(fill(
+                                                            Bounds::new(
+                                                                point(sx, origin.y + px(2.0)),
+                                                                size(
+                                                                    (ex - sx).max(px(3.0)),
+                                                                    px(16.0),
+                                                                ),
+                                                            ),
+                                                            if is_current_match {
+                                                                active_match_bg
+                                                            } else {
+                                                                match_bg
+                                                            },
+                                                        ));
+                                                    }
                                                     if let Some((sc, ec)) = msg_sel_span {
                                                         let sx =
                                                             origin.x + shaped.x_for_index(sc);
@@ -915,5 +1339,26 @@ impl Render for LogConsoleView {
                 .track_scroll(&self.scroll_handle)
                 .into_any_element()
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_compiler_file_location_with_col() {
+        let line = "ERROR: submodules/Foo/Bar.swift:42:13: error: cannot find 'x'";
+        let (range, path, line_num, col) = find_file_location(line).expect("should match");
+        assert_eq!(&line[range], "submodules/Foo/Bar.swift:42:13");
+        assert_eq!(path, "submodules/Foo/Bar.swift");
+        assert_eq!(line_num, 42);
+        assert_eq!(col, Some(13));
+    }
+
+    #[test]
+    fn ignores_urls_and_zero_lines() {
+        assert!(find_file_location("see https://example.com:8080/app").is_none());
+        assert!(find_file_location("Foo.swift:0:1 bad").is_none());
     }
 }

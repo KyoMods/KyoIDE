@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+
+use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, EventEmitter, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
     Render, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div, px, rgb,
@@ -7,6 +10,7 @@ use gpui::{
 use crate::app::app_state::AppState;
 use crate::editor::syntax::LanguageId;
 use crate::project::file_tree::FileTreeIndex;
+use crate::project::git::GitFileStatus;
 use crate::types::HostPath;
 use crate::ui::icon::{Icon, icon};
 
@@ -21,6 +25,7 @@ pub enum SidebarTreeEvent {
 pub struct SidebarTreeView {
     pub index: Option<FileTreeIndex>,
     pub selected: Option<HostPath>,
+    pub git_status: HashMap<HostPath, GitFileStatus>,
     scroll_handle: UniformListScrollHandle,
 }
 
@@ -35,8 +40,14 @@ impl SidebarTreeView {
         Self {
             index: None,
             selected: None,
+            git_status: HashMap::new(),
             scroll_handle: UniformListScrollHandle::new(),
         }
+    }
+
+    pub fn set_git_status(&mut self, status: HashMap<HostPath, GitFileStatus>, cx: &mut Context<Self>) {
+        self.git_status = status;
+        cx.notify();
     }
 
     pub fn set_root(&mut self, root: Option<HostPath>, cx: &mut Context<Self>) {
@@ -103,6 +114,12 @@ impl Render for SidebarTreeView {
                         let file_dot = lang
                             .filter(|l| *l != LanguageId::PlainText)
                             .map(|l| rgb(l.file_tint()));
+                        let git_badge = (!is_dir).then(|| this.git_status.get(&row.path).copied()).flatten();
+                        let git_color = git_badge.map(|st| match st {
+                            GitFileStatus::Added | GitFileStatus::Untracked => theme.success,
+                            GitFileStatus::Modified | GitFileStatus::Renamed => theme.caution,
+                            GitFileStatus::Deleted | GitFileStatus::Conflict => theme.danger,
+                        });
 
                         let mut el = div()
                             .id(("tree-row", i))
@@ -131,6 +148,8 @@ impl Render for SidebarTreeView {
                             .text_size(px(12.5))
                             .text_color(if is_sel || is_dir {
                                 theme.text_primary
+                            } else if let Some(gc) = git_color {
+                                gc
                             } else {
                                 theme.text_secondary
                             })
@@ -198,7 +217,18 @@ impl Render for SidebarTreeView {
                                 } else {
                                     icon(Icon::File, 13.0, theme.text_muted).into_any_element()
                                 })
-                                .child(div().truncate().child(row.name))
+                                .child(div().flex_1().min_w_0().truncate().child(row.name))
+                                .when_some(git_badge, |el, st| {
+                                    let c = git_color.unwrap_or(theme.text_muted);
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font(state.fonts.mono(FontWeight::MEDIUM))
+                                            .text_size(px(10.0))
+                                            .text_color(c)
+                                            .child(st.short_label()),
+                                    )
+                                })
                         }
                     })
                     .collect()

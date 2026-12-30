@@ -14,8 +14,8 @@ use crate::platform::environment::BuildEnvironment;
 use crate::platform::wsl_bootstrap::{DefaultWslBootstrapService, WslBootstrapService};
 use crate::runtime::cancellation::CancellationRegistry;
 use crate::runtime::coalescer::UiEvent;
+use crate::signing::default_signing_engine;
 use crate::signing::engine::SigningEngine;
-use crate::signing::zsign_engine::ZsignEngine;
 use crate::types::HostPath;
 use crate::vm::controller::VmController;
 use crate::vm::qemu_controller::{QemuAnathemaController, UnconfiguredVmController};
@@ -78,7 +78,7 @@ impl AppState {
             Arc::new(UnconfiguredVmController::new(Arc::clone(&build_env)))
         };
         let signing_engine: Arc<dyn SigningEngine> =
-            Arc::new(ZsignEngine::new(config.zsign_path.clone()));
+            default_signing_engine(config.signing_backend, config.zsign_path.clone());
         let device_manager: Arc<dyn DeviceManager> = Arc::new(IdeviceManager::new());
         let secret_store: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
         let cancellations = Arc::new(CancellationRegistry::new());
@@ -154,6 +154,37 @@ impl AppState {
 
     pub fn remove_recent_project(&mut self, path: &HostPath) {
         self.config.recent_projects.retain(|p| p != path);
+        self.persist_config();
+    }
+
+    pub fn set_signing_backend(&mut self, backend: crate::config::models::SigningBackend) {
+        self.config.signing_backend = backend;
+        self.signing_engine = default_signing_engine(backend, self.config.zsign_path.clone());
+        self.persist_config();
+    }
+
+    pub fn set_wda_transport(&mut self, transport: crate::config::models::WdaTransport) {
+        self.config.wda_transport = transport;
+        self.persist_config();
+    }
+
+    pub fn set_wda_wifi_host(&mut self, host: Option<String>) {
+        self.config.wda_wifi_host = host
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.persist_config();
+    }
+
+    pub fn set_airplay_audio_mode(&mut self, mode: crate::config::models::AirPlayAudioMode) {
+        self.config.airplay_audio_mode = mode;
+        self.persist_config();
+    }
+
+    pub fn update_session(
+        &mut self,
+        f: impl FnOnce(&mut crate::config::models::WorkspaceSession),
+    ) {
+        f(&mut self.config.session);
         self.persist_config();
     }
 

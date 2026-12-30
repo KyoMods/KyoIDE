@@ -2,7 +2,7 @@
 name = "kyo-ide"
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-only"
 description = "Native Rust + GPUI cross-platform iOS IDE for Linux and Windows (no Mac required)"
 build = "build.rs"
 
@@ -15,8 +15,10 @@ name = "kyo-ide"
 path = "src/main.rs"
 
 [features]
-default = ["desktop"]
+default = ["desktop", "czsign"]
 desktop = []
+# In-process C++17 CZsign bridge from KyoSign (Unix; eliminates argv -p leak & adds lazy IPA plan).
+czsign = []
 # Optional iOS Simulator VNC/RFB viewer (Phase 5). Disabled by default to keep binary lean.
 simulator-vnc = []
 
@@ -69,6 +71,7 @@ idevice = { version = "0.1.69", default-features = false, features = [
     "rsd",
     "tunnel_tcp_stack",
     "debug_proxy",
+    "diagnostics_relay",
     "house_arrest",
     "misagent",
     "xpc",
@@ -93,7 +96,7 @@ unicode-segmentation = "1.12"
 smallvec = "1.14"
 memchr = "2.7"
 # Already locked as a transitive dependency of gpui 0.3.0; enables zero-copy BGRA RenderImage frames and PNG window icon decode.
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 tree-sitter = "0.25"
 tree-sitter-swift = "0.7"
 tree-sitter-objc = "3.0"
@@ -138,6 +141,9 @@ windows = { version = "0.59", features = [
 [dev-dependencies]
 tempfile = "3.17"
 tokio = { version = "1.44", features = ["test-util"] }
+
+[build-dependencies]
+cc = "1.16"
 
 [profile.release]
 opt-level = 3

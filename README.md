@@ -63,6 +63,6 @@ cargo build --release
 
 The same installer is available inside the IDE under **VM → Install Bazel** and **Copy Bazel cmd**.
 
-## Licenses
+## License
 
-Dual-licensed under [`LICENSE-MIT`](LICENSE-MIT) or [`LICENSE-APACHE`](LICENSE-APACHE). Bundled font licenses are included in [`assets/fonts/`](assets/fonts/).
+Licensed under the **GNU Affero General Public License v3.0** ([`LICENSE`](LICENSE)). Third-party bundled font licenses remain in [`assets/fonts/`](assets/fonts/) and vendored `zsign` keeps its MIT license in [`vendor/czsign/zsign/LICENSE`](vendor/czsign/zsign/LICENSE).
