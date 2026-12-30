@@ -280,7 +280,7 @@ pub fn fast_appium_settings(mjpeg_enabled: bool) -> Value {
             "accessibilityDeadline": 1,
             "snapshotMaxDepth": 1,
             "defaultActiveApplication": "auto",
-            "maxTypingFrequency": 60,
+            "maxTypingFrequency": 240,
             "mjpegServerFramerate": mjpeg_fps,
             "mjpegScalingFactor": 50,
             "mjpegServerScreenshotQuality": 55
@@ -1041,10 +1041,17 @@ impl WdaSession {
     }
 
     pub async fn send_keys(&mut self, text: &str) -> KyoResult<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
         let chars: Vec<String> = text.chars().map(|c| c.to_string()).collect();
-        let timeout = ACTION_TIMEOUT.max(Duration::from_millis((chars.len() as u64) * 80 + 2500));
+        let timeout = ACTION_TIMEOUT.max(Duration::from_millis((chars.len() as u64) * 20 + 2500));
         let _ = self
-            .session_post_timeout("/wda/keys", json!({ "value": chars }), timeout)
+            .session_post_timeout(
+                "/wda/keys",
+                json!({ "value": chars, "frequency": 240 }),
+                timeout,
+            )
             .await?;
         Ok(())
     }
@@ -1492,6 +1499,7 @@ mod tests {
         assert_eq!(airplay_settings.pointer("/settings/animationCoolOffTimeout").and_then(Value::as_i64), Some(0));
         assert_eq!(airplay_settings.pointer("/settings/waitForIdleTimeout").and_then(Value::as_i64), Some(0));
         assert_eq!(airplay_settings.pointer("/settings/snapshotMaxDepth").and_then(Value::as_i64), Some(1));
+        assert_eq!(airplay_settings.pointer("/settings/maxTypingFrequency").and_then(Value::as_i64), Some(240));
         assert_eq!(airplay_settings.pointer("/settings/mjpegServerFramerate").and_then(Value::as_i64), Some(1));
         let mjpeg_settings = fast_appium_settings(true);
         assert_eq!(mjpeg_settings.pointer("/settings/mjpegServerFramerate").and_then(Value::as_i64), Some(30));

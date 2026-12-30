@@ -45,6 +45,9 @@ const LONG_PRESS_RING_START_MS: u64 = 90;
 const RIGHT_CLICK_HOLD_MS: u64 = 650;
 const DRAG_SLOP_LOGICAL: f32 = 7.0;
 const SCROLL_FLUSH_MS: u64 = 75;
+const KEY_COALESCE_IDLE_MS: u64 = 40;
+const KEY_COALESCE_MAX_WAIT_MS: u64 = 120;
+const KEY_COALESCE_MAX_CHARS: usize = 64;
 const RIPPLE_TAP_MS: u64 = 240;
 const RIPPLE_HOLD_MS: u64 = 380;
 const MAX_TRAIL_POINTS: usize = 64;
@@ -582,7 +585,7 @@ impl WdaView {
         };
         cx.notify();
 
-        let (cmd_tx, cmd_rx) = flume::bounded::<WdaCmd>(16);
+        let (cmd_tx, cmd_rx) = flume::bounded::<WdaCmd>(128);
         let (ev_tx, ev_rx) = flume::bounded::<WdaStreamEvent>(2);
         let (ctrl_tx, ctrl_rx) = flume::bounded::<Result<(), String>>(8);
         let (meta_tx, meta_rx) = flume::bounded::<Result<ConnectMeta, String>>(1);
@@ -1583,7 +1586,21 @@ impl WdaView {
         let mapped = match key {
             "enter" => Some("\n".to_owned()),
             "backspace" => Some("\u{0008}".to_owned()),
-            _ if !mods.control && !mods.alt && !mods.platform => ev.keystroke.key_char.clone(),
+            "space" => Some(" ".to_owned()),
+            _ if !mods.control && !mods.alt && !mods.platform => ev
+                .keystroke
+                .key_char
+                .clone()
+                .filter(|ch| !ch.chars().any(char::is_control))
+                .or_else(|| {
+                    (key.chars().count() == 1 && !key.chars().any(char::is_control)).then(|| {
+                        if mods.shift {
+                            key.to_uppercase()
+                        } else {
+                            key.to_owned()
+                        }
+                    })
+                }),
             _ => None,
         };
         if let Some(text) = mapped {
@@ -1626,7 +1643,8 @@ async fn run_command_loop(
                 Err(_) => break,
             }
         };
-        // Coalesce consecutive queued scroll ticks into one swipe so scrolling never lags behind.
+        // Coalesce consecutive queued scroll ticks and rapid keystrokes into single WDA
+        // requests because every /wda/keys call carries ~300 ms of fixed XCTest overhead.
         let cmd = match cmd {
             WdaCmd::Scroll {
                 x,
@@ -1649,6 +1667,52 @@ async fn run_command_loop(
                     }
                 }
                 WdaCmd::Scroll { x, y, dx, dy }
+            }
+            WdaCmd::SendKeys(mut text) => {
+                let start = Instant::now();
+                let mut flush_now = text.contains('\n');
+                while !flush_now && text.chars().count() < KEY_COALESCE_MAX_CHARS {
+                    match cmd_rx.try_recv() {
+                        Ok(WdaCmd::SendKeys(more)) => {
+                            if more.contains('\n') {
+                                flush_now = true;
+                            }
+                            text.push_str(&more);
+                        }
+                        Ok(other) => {
+                            deferred = Some(other);
+                            break;
+                        }
+                        Err(flume::TryRecvError::Empty) => {
+                            let elapsed = start.elapsed().as_millis() as u64;
+                            if elapsed >= KEY_COALESCE_MAX_WAIT_MS {
+                                break;
+                            }
+                            let wait = Duration::from_millis(
+                                KEY_COALESCE_IDLE_MS.min(KEY_COALESCE_MAX_WAIT_MS - elapsed),
+                            );
+                            let next = tokio::select! {
+                                _ = cancel.cancelled() => return,
+                                r = tokio::time::timeout(wait, cmd_rx.recv_async()) => r,
+                            };
+                            match next {
+                                Ok(Ok(WdaCmd::SendKeys(more))) => {
+                                    if more.contains('\n') {
+                                        flush_now = true;
+                                    }
+                                    text.push_str(&more);
+                                }
+                                Ok(Ok(other)) => {
+                                    deferred = Some(other);
+                                    break;
+                                }
+                                Ok(Err(_)) | Err(_) => break,
+                            }
+                        }
+                        Err(flume::TryRecvError::Disconnected) => break,
+                    }
+                }
+                WdaCmd::SendKeys(text)
             }
             other => other,
         };
