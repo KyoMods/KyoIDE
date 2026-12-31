@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::device::manager::PortForwardHandle;
@@ -6,8 +9,31 @@ use crate::error::{KyoError, KyoResult};
 use crate::types::DeviceId;
 use idevice::usbmuxd::UsbmuxdAddr;
 
+async fn connect_device_port(
+    addr: &UsbmuxdAddr,
+    udid: &str,
+    device_port: u16,
+    cached_dev_id: &Mutex<Option<u32>>,
+) -> Option<idevice::Idevice> {
+    let cached = *cached_dev_id.lock().await;
+    if let Some(dev_id) = cached
+        && let Ok(mux) = addr.connect(0).await
+        && let Ok(idev) = mux.connect_to_device(dev_id, device_port, "kyo-fwd").await
+    {
+        return Some(idev);
+    }
+
+    let mut mux = addr.connect(0).await.ok()?;
+    let dev = mux.get_device(udid).await.ok()?;
+    *cached_dev_id.lock().await = Some(dev.device_id);
+    let mux2 = addr.connect(0).await.ok()?;
+    mux2.connect_to_device(dev.device_id, device_port, "kyo-fwd")
+        .await
+        .ok()
+}
+
 /// Starts a loopback TCP listener forwarding connections over USB `usbmuxd`
-/// to `device_port` on `udid` (e.g. `:22` for jailbroken SSH or debugserver).
+/// to `device_port` on `udid` (e.g. `:22` for jailbroken SSH or `:8100` for WDA).
 pub async fn start_usb_port_forward(
     addr: UsbmuxdAddr,
     udid: DeviceId,
@@ -24,6 +50,7 @@ pub async fn start_usb_port_forward(
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let task_udid = udid.clone();
+    let cached_dev_id = Arc::new(Mutex::new(None::<u32>));
 
     tokio::spawn(async move {
         loop {
@@ -37,17 +64,16 @@ pub async fn start_usb_port_forward(
                     let conn_addr = addr.clone();
                     let conn_udid = task_udid.clone();
                     let conn_cancel = task_cancel.clone();
+                    let conn_cache = Arc::clone(&cached_dev_id);
                     tokio::spawn(async move {
-                        let Ok(mut mux) = conn_addr.connect(0).await else {
-                            return;
-                        };
-                        let Ok(dev) = mux.get_device(conn_udid.as_str()).await else {
-                            return;
-                        };
-                        let Ok(mux2) = conn_addr.connect(0).await else {
-                            return;
-                        };
-                        let Ok(idev) = mux2.connect_to_device(dev.device_id, device_port, "kyo-fwd").await else {
+                        let Some(idev) = connect_device_port(
+                            &conn_addr,
+                            conn_udid.as_str(),
+                            device_port,
+                            &conn_cache,
+                        )
+                        .await
+                        else {
                             return;
                         };
                         let Some(mut remote) = idev.get_socket() else {

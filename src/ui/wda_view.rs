@@ -44,10 +44,12 @@ const LONG_PRESS_ARM_MS: u64 = 380;
 const LONG_PRESS_RING_START_MS: u64 = 90;
 const RIGHT_CLICK_HOLD_MS: u64 = 650;
 const DRAG_SLOP_LOGICAL: f32 = 7.0;
-const SCROLL_FLUSH_MS: u64 = 75;
+const SCROLL_COALESCE_IDLE_MS: u64 = 25;
+const SCROLL_COALESCE_MAX_WAIT_MS: u64 = 60;
 const KEY_COALESCE_IDLE_MS: u64 = 40;
 const KEY_COALESCE_MAX_WAIT_MS: u64 = 120;
 const KEY_COALESCE_MAX_CHARS: usize = 64;
+const DOUBLE_TAP_COALESCE_RADIUS: f32 = 16.0;
 const RIPPLE_TAP_MS: u64 = 240;
 const RIPPLE_HOLD_MS: u64 = 380;
 const MAX_TRAIL_POINTS: usize = 64;
@@ -128,24 +130,6 @@ struct TouchRipple {
     duration: Duration,
 }
 
-struct ScrollAccumulator {
-    pending_dx: f32,
-    pending_dy: f32,
-    anchor_log: (f32, f32),
-    last_sent: Instant,
-}
-
-impl Default for ScrollAccumulator {
-    fn default() -> Self {
-        Self {
-            pending_dx: 0.0,
-            pending_dy: 0.0,
-            anchor_log: (196.0, 426.0),
-            last_sent: Instant::now() - Duration::from_secs(1),
-        }
-    }
-}
-
 #[derive(Clone)]
 struct TouchOverlayState {
     fit: Bounds<Pixels>,
@@ -197,7 +181,6 @@ pub struct WdaView {
     hover_pos: Option<Point<Pixels>>,
     active_touch: Option<ActiveTouch>,
     ripples: Vec<TouchRipple>,
-    scroll_acc: ScrollAccumulator,
     cmd_tx: Option<flume::Sender<WdaCmd>>,
     session_cancel: Option<CancellationToken>,
     apps: Vec<InstalledApp>,
@@ -293,7 +276,6 @@ impl WdaView {
             hover_pos: None,
             active_touch: None,
             ripples: Vec::new(),
-            scroll_acc: ScrollAccumulator::default(),
             cmd_tx: None,
             session_cancel: None,
             apps: Vec::new(),
@@ -586,7 +568,7 @@ impl WdaView {
         cx.notify();
 
         let (cmd_tx, cmd_rx) = flume::bounded::<WdaCmd>(128);
-        let (ev_tx, ev_rx) = flume::bounded::<WdaStreamEvent>(2);
+        let (ev_tx, ev_rx) = flume::bounded::<WdaStreamEvent>(4);
         let (ctrl_tx, ctrl_rx) = flume::bounded::<Result<(), String>>(8);
         let (meta_tx, meta_rx) = flume::bounded::<Result<ConnectMeta, String>>(1);
         let (mute_tx, mute_rx) = watch::channel(audio_mode == AirPlayAudioMode::Mute);
@@ -706,23 +688,27 @@ impl WdaView {
                 .await;
 
             let shared = Arc::new(Mutex::new(session));
-            let last_mjpeg_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let mjpeg_epoch = Instant::now();
+            let mjpeg_saw_frame = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mjpeg_unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mjpeg_handle = mjpeg_ep.map(|(m_host, m_port)| {
                 let stream_cancel = cancel.clone();
                 let stream_ev_tx = ev_tx.clone();
-                let mjpeg_ts = Arc::clone(&last_mjpeg_ms);
+                let saw_flag = Arc::clone(&mjpeg_saw_frame);
+                let unavail_flag = Arc::clone(&mjpeg_unavailable);
                 tokio::spawn(async move {
                     let (inner_tx, inner_rx) = flume::bounded::<WdaStreamEvent>(2);
                     let reader = tokio::spawn(async move {
                         run_mjpeg_stream(&m_host, m_port, inner_tx, stream_cancel).await;
                     });
                     while let Ok(ev) = inner_rx.recv_async().await {
-                        if matches!(ev, WdaStreamEvent::Frame { .. }) {
-                            mjpeg_ts.store(
-                                mjpeg_epoch.elapsed().as_millis() as u64,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
+                        match &ev {
+                            WdaStreamEvent::Frame { .. } => {
+                                saw_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            WdaStreamEvent::MjpegUnavailable(_) => {
+                                unavail_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            _ => {}
                         }
                         let _ = stream_ev_tx.try_send(ev);
                     }
@@ -730,19 +716,22 @@ impl WdaView {
                 })
             });
 
-            // Fallback screenshot poller stays idle while MJPEG delivers frames,
-            // and never acquires `shared.lock()` so touch commands stay instant.
+            // Fallback screenshot poller stays completely idle once MJPEG has delivered frames
+            // so static screens never trigger `GET /screenshot` bursts that block touch input.
             let poll_cancel = cancel.clone();
             let poll_ev_tx = ev_tx.clone();
-            let poll_ts = Arc::clone(&last_mjpeg_ms);
+            let poll_saw = Arc::clone(&mjpeg_saw_frame);
+            let poll_unavail = Arc::clone(&mjpeg_unavailable);
             let poll_handle = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(1200)).await;
+                tokio::select! {
+                    _ = poll_cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
                 let mut last_png = Vec::new();
                 while !poll_cancel.is_cancelled() {
-                    let last_seen = poll_ts.load(std::sync::atomic::Ordering::Relaxed);
-                    let now_ms = mjpeg_epoch.elapsed().as_millis() as u64;
-                    let mjpeg_active = last_seen > 0 && now_ms.saturating_sub(last_seen) < 2500;
-                    if !mjpeg_active
+                    let need_fallback = poll_unavail.load(std::sync::atomic::Ordering::Relaxed)
+                        || !poll_saw.load(std::sync::atomic::Ordering::Relaxed);
+                    if need_fallback
                         && let Ok(png) = WdaSession::screenshot_png_at(&shot_target).await
                         && png != last_png
                     {
@@ -762,7 +751,7 @@ impl WdaView {
                     }
                     tokio::select! {
                         _ = poll_cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(650)) => {}
+                        _ = tokio::time::sleep(Duration::from_millis(750)) => {}
                     }
                 }
             });
@@ -865,71 +854,95 @@ impl WdaView {
             });
             ctrl_task.detach();
 
-            while let Ok(ev) = ev_rx.recv_async().await {
-                let alive = this.update(cx, |view, cx| match ev {
-                    WdaStreamEvent::Frame {
-                        width,
-                        height,
-                        png_or_jpeg,
-                        is_png,
-                        bgra,
-                    } => {
-                        if let Some(buf) = RgbaImage::from_raw(width, height, bgra) {
-                            let img = Arc::new(gpui::RenderImage::new(smallvec![Frame::new(buf)]));
-                            if let Some(old) = view.current_image.replace(img) {
-                                view.previous_image = Some(old);
+            while let Ok(first_ev) = ev_rx.recv_async().await {
+                // Drain queued frames so GPUI only uploads & renders the freshest framebuffer
+                // while preserving every non-Frame control/error event in order.
+                let mut latest_frame: Option<WdaStreamEvent> = None;
+                let mut non_frames: Vec<WdaStreamEvent> = Vec::new();
+                let mut push_ev = |ev: WdaStreamEvent| {
+                    if matches!(ev, WdaStreamEvent::Frame { .. }) {
+                        latest_frame = Some(ev);
+                    } else {
+                        non_frames.push(ev);
+                    }
+                };
+                push_ev(first_ev);
+                while let Ok(more) = ev_rx.try_recv() {
+                    push_ev(more);
+                }
+
+                let mut batch: Vec<WdaStreamEvent> = Vec::with_capacity(non_frames.len() + 1);
+                if let Some(frame) = latest_frame {
+                    batch.push(frame);
+                }
+                batch.extend(non_frames);
+
+                let alive = this.update(cx, |view, cx| {
+                    for ev in batch {
+                        match ev {
+                            WdaStreamEvent::Frame {
+                                width,
+                                height,
+                                png_or_jpeg,
+                                is_png,
+                                bgra,
+                            } => {
+                                if let Some(buf) = RgbaImage::from_raw(width, height, bgra) {
+                                    let img =
+                                        Arc::new(gpui::RenderImage::new(smallvec![Frame::new(buf)]));
+                                    if let Some(old) = view.current_image.replace(img) {
+                                        view.previous_image = Some(old);
+                                    }
+                                    view.fb_size = (width, height);
+                                    if !png_or_jpeg.is_empty() {
+                                        view.last_frame_bytes = Some((png_or_jpeg, is_png));
+                                    }
+                                    view.connected = true;
+                                    view.error = None;
+                                    if view.command_error.is_none() {
+                                        view.status = format!("{width}×{height}");
+                                    }
+                                }
                             }
-                            view.fb_size = (width, height);
-                            if !png_or_jpeg.is_empty() {
-                                view.last_frame_bytes = Some((png_or_jpeg, is_png));
+                            WdaStreamEvent::MjpegUnavailable(_) => {
+                                if view.current_image.is_none() {
+                                    view.status = "PNG fallback".to_owned();
+                                }
                             }
-                            view.connected = true;
-                            view.error = None;
-                            if view.command_error.is_none() {
-                                view.status = format!("{width}×{height}");
+                            WdaStreamEvent::Error(msg) => {
+                                view.command_error = Some(msg.clone());
+                                if !view.connected {
+                                    view.error = Some(msg.clone());
+                                } else {
+                                    view.status = format!("Error: {msg}");
+                                    let should_toast = view
+                                        .last_error_toast_at
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(4));
+                                    if should_toast {
+                                        view.last_error_toast_at = Some(Instant::now());
+                                        cx.emit(WdaViewEvent::Toast(ToastMessage {
+                                            id: 0,
+                                            kind: ToastKind::Warning,
+                                            title: "WDA command failed".to_owned(),
+                                            detail: Some(msg),
+                                        }));
+                                    }
+                                }
                             }
-                            cx.notify();
+                            WdaStreamEvent::Stopped => {
+                                view.connected = false;
+                                view.control_ready = false;
+                                view.active_control_transport = None;
+                                view.connecting = false;
+                                view.airplay_mute_tx = None;
+                                view.command_error = None;
+                                if view.error.is_none() {
+                                    view.status = "Disconnected".to_owned();
+                                }
+                            }
                         }
                     }
-                    WdaStreamEvent::MjpegUnavailable(_) => {
-                        if view.current_image.is_none() {
-                            view.status = "PNG fallback".to_owned();
-                        }
-                        cx.notify();
-                    }
-                    WdaStreamEvent::Error(msg) => {
-                        view.command_error = Some(msg.clone());
-                        if !view.connected {
-                            view.error = Some(msg.clone());
-                        } else {
-                            view.status = format!("Error: {msg}");
-                            let should_toast = view
-                                .last_error_toast_at
-                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(4));
-                            if should_toast {
-                                view.last_error_toast_at = Some(Instant::now());
-                                cx.emit(WdaViewEvent::Toast(ToastMessage {
-                                    id: 0,
-                                    kind: ToastKind::Warning,
-                                    title: "WDA command failed".to_owned(),
-                                    detail: Some(msg),
-                                }));
-                            }
-                        }
-                        cx.notify();
-                    }
-                    WdaStreamEvent::Stopped => {
-                        view.connected = false;
-                        view.control_ready = false;
-                        view.active_control_transport = None;
-                        view.connecting = false;
-                        view.airplay_mute_tx = None;
-                        view.command_error = None;
-                        if view.error.is_none() {
-                            view.status = "Disconnected".to_owned();
-                        }
-                        cx.notify();
-                    }
+                    cx.notify();
                 });
                 if alive.is_err() {
                     break;
@@ -1494,11 +1507,10 @@ impl WdaView {
                     duration_ms,
                 });
                 self.status = format!("Hold {:.1}s", duration_ms as f32 / 1000.0);
-            } else if ev.click_count >= 2 {
-                self.push_ripple(end_win, false);
-                self.send(WdaCmd::DoubleTap(end_log.0, end_log.1));
-                self.status = "Double tap".to_owned();
             } else {
+                // Send single `Tap` on every click; if click 2 lands while click 1 is still
+                // queued, `run_command_loop` coalesces the pair into one W3C `DoubleTap`
+                // instead of emitting 3 total taps.
                 self.push_ripple(end_win, false);
                 self.send(WdaCmd::Tap(end_log.0, end_log.1));
             }
@@ -1540,29 +1552,13 @@ impl WdaView {
             ScrollDelta::Lines(p) => (p.x * 110.0, p.y * 110.0),
             ScrollDelta::Pixels(p) => (f32::from(p.x) * 1.4, f32::from(p.y) * 1.4),
         };
-        // Natural touch mapping: wheel down moves finger up (dy < 0) to reveal content below.
-        self.scroll_acc.pending_dx += dx;
-        self.scroll_acc.pending_dy += dy;
-        self.scroll_acc.anchor_log = (ax, ay);
-
-        let now = Instant::now();
-        if now.duration_since(self.scroll_acc.last_sent).as_millis() as u64 >= SCROLL_FLUSH_MS {
-            let (lw, lh) = self.current_logical();
-            let max_dx = lw * 0.45;
-            let max_dy = lh * 0.42;
-            let fdx = self.scroll_acc.pending_dx.clamp(-max_dx, max_dx);
-            let fdy = self.scroll_acc.pending_dy.clamp(-max_dy, max_dy);
-            self.scroll_acc.pending_dx = 0.0;
-            self.scroll_acc.pending_dy = 0.0;
-            self.scroll_acc.last_sent = now;
-            if fdx.hypot(fdy) >= 8.0 {
-                self.send(WdaCmd::Scroll {
-                    x: self.scroll_acc.anchor_log.0,
-                    y: self.scroll_acc.anchor_log.1,
-                    dx: fdx,
-                    dy: fdy,
-                });
-            }
+        if dx.hypot(dy) >= 2.0 {
+            self.send(WdaCmd::Scroll {
+                x: ax,
+                y: ay,
+                dx,
+                dy,
+            });
         }
         cx.stop_propagation();
     }
@@ -1643,27 +1639,105 @@ async fn run_command_loop(
                 Err(_) => break,
             }
         };
-        // Coalesce consecutive queued scroll ticks and rapid keystrokes into single WDA
-        // requests because every /wda/keys call carries ~300 ms of fixed XCTest overhead.
+        // Coalesce rapid wheel bursts, paired taps, stale swipe backlogs, and keystrokes
+        // so WDA never builds multi-second input lag behind the user's cursor.
         let cmd = match cmd {
-            WdaCmd::Scroll {
-                x,
-                y,
-                mut dx,
-                mut dy,
+            WdaCmd::Tap(x, y) => match cmd_rx.try_recv() {
+                Ok(WdaCmd::Tap(x2, y2))
+                    if (x2 - x).hypot(y2 - y) <= DOUBLE_TAP_COALESCE_RADIUS =>
+                {
+                    WdaCmd::DoubleTap(x2, y2)
+                }
+                Ok(other) => {
+                    deferred = Some(other);
+                    WdaCmd::Tap(x, y)
+                }
+                Err(_) => WdaCmd::Tap(x, y),
+            },
+            WdaCmd::GesturePath {
+                mut points,
+                mut hold_before_move_ms,
             } => {
-                while let Ok(extra) = cmd_rx.try_recv() {
-                    match extra {
-                        WdaCmd::Scroll {
-                            dx: edx, dy: edy, ..
-                        } => {
-                            dx += edx;
-                            dy += edy;
+                // If multiple drags queued up while WDA was busy, keep only the latest drag
+                // so the phone doesn't keep swiping seconds after the user stops.
+                while hold_before_move_ms < LONG_PRESS_ARM_MS {
+                    match cmd_rx.try_recv() {
+                        Ok(WdaCmd::GesturePath {
+                            points: next_pts,
+                            hold_before_move_ms: next_hold,
+                        }) if next_hold < LONG_PRESS_ARM_MS => {
+                            points = next_pts;
+                            hold_before_move_ms = next_hold;
                         }
-                        other => {
+                        Ok(other) => {
                             deferred = Some(other);
                             break;
                         }
+                        Err(_) => break,
+                    }
+                }
+                WdaCmd::GesturePath {
+                    points,
+                    hold_before_move_ms,
+                }
+            }
+            WdaCmd::Scroll {
+                mut x,
+                mut y,
+                mut dx,
+                mut dy,
+            } => {
+                let start = Instant::now();
+                loop {
+                    match cmd_rx.try_recv() {
+                        Ok(WdaCmd::Scroll {
+                            x: ex,
+                            y: ey,
+                            dx: edx,
+                            dy: edy,
+                        }) => {
+                            x = ex;
+                            y = ey;
+                            dx += edx;
+                            dy += edy;
+                        }
+                        Ok(other) => {
+                            deferred = Some(other);
+                            break;
+                        }
+                        Err(flume::TryRecvError::Empty) => {
+                            let elapsed = start.elapsed().as_millis() as u64;
+                            if elapsed >= SCROLL_COALESCE_MAX_WAIT_MS {
+                                break;
+                            }
+                            let wait = Duration::from_millis(
+                                SCROLL_COALESCE_IDLE_MS
+                                    .min(SCROLL_COALESCE_MAX_WAIT_MS - elapsed),
+                            );
+                            let next = tokio::select! {
+                                _ = cancel.cancelled() => return,
+                                r = tokio::time::timeout(wait, cmd_rx.recv_async()) => r,
+                            };
+                            match next {
+                                Ok(Ok(WdaCmd::Scroll {
+                                    x: ex,
+                                    y: ey,
+                                    dx: edx,
+                                    dy: edy,
+                                })) => {
+                                    x = ex;
+                                    y = ey;
+                                    dx += edx;
+                                    dy += edy;
+                                }
+                                Ok(Ok(other)) => {
+                                    deferred = Some(other);
+                                    break;
+                                }
+                                Ok(Err(_)) | Err(_) => break,
+                            }
+                        }
+                        Err(flume::TryRecvError::Disconnected) => break,
                     }
                 }
                 WdaCmd::Scroll { x, y, dx, dy }
@@ -1727,7 +1801,13 @@ async fn run_command_loop(
                 points,
                 hold_before_move_ms,
             } => guard.gesture_path(&points, hold_before_move_ms).await,
-            WdaCmd::Scroll { x, y, dx, dy } => guard.scroll_swipe(x, y, dx, dy, logical).await,
+            WdaCmd::Scroll { x, y, dx, dy } => {
+                let max_dx = logical.0.max(100.0) * 0.45;
+                let max_dy = logical.1.max(100.0) * 0.42;
+                guard
+                    .scroll_swipe(x, y, dx.clamp(-max_dx, max_dx), dy.clamp(-max_dy, max_dy), logical)
+                    .await
+            }
             WdaCmd::EdgeBack => guard.edge_back(logical).await,
             WdaCmd::AppSwitcher => guard.app_switcher(logical).await,
             WdaCmd::Home => guard.home().await,

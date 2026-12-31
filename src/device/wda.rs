@@ -18,14 +18,18 @@ pub const DEFAULT_WDA_PORT: u16 = 8100;
 pub const DEFAULT_MJPEG_PORT: u16 = 9100;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
-const SESSION_CREATE_TIMEOUT: Duration = Duration::from_secs(9);
-const ACTION_TIMEOUT: Duration = Duration::from_secs(4);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
+const SESSION_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACTION_TIMEOUT: Duration = Duration::from_secs(8);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const DELETE_SESSION_TIMEOUT: Duration = Duration::from_millis(450);
 const WINDOW_SIZE_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_HTTP_RESPONSE: usize = 16 * 1024 * 1024;
 const MAX_MJPEG_BUFFER: usize = 8 * 1024 * 1024;
-const MAX_GESTURE_POINTS: usize = 10;
+/// Each `pointerMove` in WDA's `FBW3CActionsSynthesizer` resolves an `XCUICoordinate.screenPoint`
+/// via `testmanagerd` (~100–120 ms each). Keep straight swipes to 2 points and curved drags <= 4.
+const MAX_GESTURE_POINTS: usize = 4;
+const STRAIGHT_SWIPE_DEV_PT: f32 = 22.0;
+const MAX_SYNTHETIC_SWIPE_MS: u64 = 240;
 
 /// Transport endpoint for a WebDriverAgent session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +194,38 @@ pub fn downsample_path(points: &[TouchPoint], max_points: usize) -> Vec<TouchPoi
     out
 }
 
+/// Collapses near-straight swipes to 2 endpoints (cutting ~1s of per-point WDA IPC)
+/// while keeping up to `max_points` waypoints for genuinely curved gestures.
+pub fn simplify_gesture_path(points: &[TouchPoint], max_points: usize) -> Vec<TouchPoint> {
+    if points.len() <= 2 {
+        return points.to_vec();
+    }
+    let first = points[0];
+    let last = points[points.len() - 1];
+    let dx = last.x - first.x;
+    let dy = last.y - first.y;
+    let chord_len = dx.hypot(dy);
+    let max_dev = if chord_len <= 1.0 {
+        points
+            .iter()
+            .skip(1)
+            .take(points.len().saturating_sub(2))
+            .map(|p| (p.x - first.x).hypot(p.y - first.y))
+            .fold(0.0f32, f32::max)
+    } else {
+        points
+            .iter()
+            .skip(1)
+            .take(points.len().saturating_sub(2))
+            .map(|p| ((p.x - first.x) * dy - (p.y - first.y) * dx).abs() / chord_len)
+            .fold(0.0f32, f32::max)
+    };
+    if max_dev < STRAIGHT_SWIPE_DEV_PT {
+        return vec![first, last];
+    }
+    downsample_path(points, max_points.clamp(2, MAX_GESTURE_POINTS))
+}
+
 fn wda_not_running_error(target: &WdaTarget) -> KyoError {
     if target.is_wifi {
         KyoError::Device {
@@ -264,7 +300,8 @@ pub fn volume_button_hid_usage(name: &str) -> Option<u32> {
 }
 
 /// Builds WDA's fast Appium settings payload that eliminates XCTest's default 2s
-/// animation cool-off and deep AX snapshot stalls.
+/// animation cool-off, deep AX snapshot stalls, and 9s+ `auto` active-app lookups
+/// inside heavy animated apps (e.g. TikTok/Reels/games).
 pub fn fast_appium_settings(mjpeg_enabled: bool) -> Value {
     let mjpeg_fps = if mjpeg_enabled { 30 } else { 1 };
     json!({
@@ -277,9 +314,9 @@ pub fn fast_appium_settings(mjpeg_enabled: bool) -> Value {
             "shouldUseTestManagerForVisibilityDetection": false,
             "shouldUseCompactResponses": true,
             "respectSystemAlerts": false,
-            "accessibilityDeadline": 1,
+            "accessibilityDeadline": 0.5,
             "snapshotMaxDepth": 1,
-            "defaultActiveApplication": "auto",
+            "defaultActiveApplication": "com.apple.springboard",
             "maxTypingFrequency": 240,
             "mjpegServerFramerate": mjpeg_fps,
             "mjpegScalingFactor": 50,
@@ -391,14 +428,23 @@ impl WdaSession {
     }
 
     async fn create_fast_session(&mut self) -> KyoResult<String> {
+        // Binding to SpringBoard with `forceAppLaunch: false` and `shouldTerminateApp: false`
+        // keeps the user's current foreground app untouched while letting `FBSession.activeApplication`
+        // short-circuit in ~3 ms instead of stalling up to 10 s probing animated foreground apps.
         let fast_caps = json!({
             "capabilities": {
                 "alwaysMatch": {
+                    "bundleId": "com.apple.springboard",
+                    "forceAppLaunch": false,
+                    "shouldTerminateApp": false,
                     "shouldWaitForQuiescence": false,
+                    "disableAutomaticScreenshots": true,
+                    "shouldUseSingletonTestManager": true,
+                    "eventloopIdleDelaySec": 0,
                     "waitForIdleTimeout": 0,
                     "animationCoolOffTimeout": 0,
                     "actionAcknowledgmentTimeout": 0,
-                    "forceAppLaunch": false
+                    "accessibilityDeadline": 0.5
                 }
             }
         });
@@ -434,7 +480,10 @@ impl WdaSession {
     }
 
     fn should_recover_session(err: &KyoError) -> bool {
-        matches!(err, KyoError::Device { code: "WDA_TIMEOUT", .. }) || is_invalid_session_error(err)
+        // Never reset & replay on `WDA_TIMEOUT`: dropping the TCP socket does not cancel
+        // WDA's in-flight XCTest synthesis, so recreating a session queues behind it and
+        // causes multi-second cascading timeouts + duplicate gestures.
+        is_invalid_session_error(err)
     }
 
     async fn reset_fast_session(&mut self) -> KyoResult<String> {
@@ -871,13 +920,18 @@ impl WdaSession {
                 self.tap(first.x, first.y).await
             };
         }
-        let sampled = downsample_path(points, MAX_GESTURE_POINTS);
-        let total_span = sampled
+        let sampled = simplify_gesture_path(points, MAX_GESTURE_POINTS);
+        let raw_span = sampled
             .last()
             .map_or(0, |last| last.t_ms.saturating_sub(first.t_ms));
-        let scale = if total_span < 55 && sampled.len() > 1 {
-            // Ensure ultra-fast flicks still span >= 55 ms so XCTest preserves momentum.
-            55.0 / (total_span.max(1) as f64)
+        let max_span = if hold_before_move_ms >= 180 {
+            600
+        } else {
+            MAX_SYNTHETIC_SWIPE_MS
+        };
+        let target_span = raw_span.clamp(55, max_span);
+        let scale = if sampled.len() > 1 {
+            target_span as f64 / (raw_span.max(1) as f64)
         } else {
             1.0
         };
@@ -900,7 +954,7 @@ impl WdaSession {
         let mut prev_t = first.t_ms;
         for pt in sampled.iter().skip(1) {
             let raw_dt = pt.t_ms.saturating_sub(prev_t) as f64 * scale;
-            let dt = (raw_dt.round() as u64).clamp(8, 260);
+            let dt = (raw_dt.round() as u64).clamp(16, max_span);
             prev_t = pt.t_ms;
             actions.push(json!({
                 "type": "pointerMove",
@@ -913,7 +967,7 @@ impl WdaSession {
         let timeout = ACTION_TIMEOUT.max(Duration::from_millis(
             hold_before_move_ms
                 .min(4000)
-                .saturating_add((total_span as f64 * scale) as u64)
+                .saturating_add(target_span)
                 .saturating_add(3000),
         ));
         self.post_actions_with_timeout(actions, timeout).await
@@ -1272,6 +1326,8 @@ pub fn drain_jpeg_frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
 }
 
 /// Connects to WDA's MJPEG server (`host:port`) and streams decoded BGRA frames.
+/// Decouples TCP reading from JPEG decoding via a latest-frame-wins `watch` slot so
+/// stale frames never pile up in the kernel socket buffer while previous frames decode.
 pub async fn run_mjpeg_stream(
     host: &str,
     port: u16,
@@ -1293,8 +1349,38 @@ pub async fn run_mjpeg_stream(
         return;
     }
 
-    let mut acc = Vec::with_capacity(64 * 1024);
-    let mut chunk = [0u8; 16 * 1024];
+    let (latest_tx, mut latest_rx) = tokio::sync::watch::channel::<Option<Vec<u8>>>(None);
+    let dec_tx = ev_tx.clone();
+    let dec_cancel = cancel.clone();
+    let decoder = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = dec_cancel.cancelled() => break,
+                changed = latest_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let Some(latest) = latest_rx.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    let for_decode = latest.clone();
+                    let decoded = tokio::task::spawn_blocking(move || decode_jpeg_to_bgra(&for_decode)).await;
+                    if let Ok(Ok((width, height, bgra))) = decoded {
+                        let _ = dec_tx.try_send(WdaStreamEvent::Frame {
+                            width,
+                            height,
+                            png_or_jpeg: latest,
+                            is_png: false,
+                            bgra,
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    let mut acc = Vec::with_capacity(128 * 1024);
+    let mut chunk = vec![0u8; 64 * 1024];
     let mut saw_frame = false;
     loop {
         tokio::select! {
@@ -1315,18 +1401,8 @@ pub async fn run_mjpeg_stream(
                     acc.extend_from_slice(&chunk[..n]);
                     let frames = drain_jpeg_frames(&mut acc);
                     if let Some(latest) = frames.into_iter().last() {
-                        let for_decode = latest.clone();
-                        let decoded = tokio::task::spawn_blocking(move || decode_jpeg_to_bgra(&for_decode)).await;
-                        if let Ok(Ok((width, height, bgra))) = decoded {
-                            saw_frame = true;
-                            let _ = ev_tx.try_send(WdaStreamEvent::Frame {
-                                width,
-                                height,
-                                png_or_jpeg: latest,
-                                is_png: false,
-                                bgra,
-                            });
-                        }
+                        saw_frame = true;
+                        let _ = latest_tx.send(Some(latest));
                     }
                 }
                 Err(e) => {
@@ -1342,6 +1418,8 @@ pub async fn run_mjpeg_stream(
             }
         }
     }
+    drop(latest_tx);
+    let _ = decoder.await;
 }
 
 /// Decodes a standard base64 string (ignoring ASCII whitespace) into raw bytes.
@@ -1494,6 +1572,33 @@ mod tests {
     }
 
     #[test]
+    fn simplifies_straight_swipes_to_two_points_and_keeps_curved_waypoints() {
+        let straight: Vec<TouchPoint> = (0..20)
+            .map(|i| TouchPoint {
+                x: 200.0 + (i as f32) * 0.5,
+                y: 700.0 - (i as f32) * 20.0,
+                t_ms: i * 10,
+            })
+            .collect();
+        let simplified = simplify_gesture_path(&straight, MAX_GESTURE_POINTS);
+        assert_eq!(simplified.len(), 2);
+        assert_eq!(simplified[0], straight[0]);
+        assert_eq!(simplified[1], straight[19]);
+
+        let curved = vec![
+            TouchPoint { x: 100.0, y: 100.0, t_ms: 0 },
+            TouchPoint { x: 100.0, y: 250.0, t_ms: 40 },
+            TouchPoint { x: 100.0, y: 400.0, t_ms: 80 },
+            TouchPoint { x: 220.0, y: 400.0, t_ms: 120 },
+            TouchPoint { x: 340.0, y: 400.0, t_ms: 160 },
+        ];
+        let kept = simplify_gesture_path(&curved, MAX_GESTURE_POINTS);
+        assert_eq!(kept.len(), MAX_GESTURE_POINTS);
+        assert_eq!(kept[0], curved[0]);
+        assert_eq!(kept[kept.len() - 1], curved[4]);
+    }
+
+    #[test]
     fn builds_fast_settings_and_detects_invalid_session_errors() {
         let airplay_settings = fast_appium_settings(false);
         assert_eq!(airplay_settings.pointer("/settings/animationCoolOffTimeout").and_then(Value::as_i64), Some(0));
@@ -1501,6 +1606,12 @@ mod tests {
         assert_eq!(airplay_settings.pointer("/settings/snapshotMaxDepth").and_then(Value::as_i64), Some(1));
         assert_eq!(airplay_settings.pointer("/settings/maxTypingFrequency").and_then(Value::as_i64), Some(240));
         assert_eq!(airplay_settings.pointer("/settings/mjpegServerFramerate").and_then(Value::as_i64), Some(1));
+        assert_eq!(
+            airplay_settings
+                .pointer("/settings/defaultActiveApplication")
+                .and_then(Value::as_str),
+            Some("com.apple.springboard")
+        );
         let mjpeg_settings = fast_appium_settings(true);
         assert_eq!(mjpeg_settings.pointer("/settings/mjpegServerFramerate").and_then(Value::as_i64), Some(30));
 
@@ -1513,12 +1624,18 @@ mod tests {
             udid: None,
             message: "WDA returned HTTP 404: Session does not exist".to_owned(),
         };
+        let timeout_err = KyoError::Device {
+            code: "WDA_TIMEOUT",
+            udid: None,
+            message: "Timed out calling WDA POST /session/abc/actions".to_owned(),
+        };
         let other = KyoError::Device {
             code: "WDA_STATUS_ERROR",
             udid: None,
             message: "WDA returned HTTP 500: element stale".to_owned(),
         };
-        assert!(is_invalid_session_error(&expired));
-        assert!(!is_invalid_session_error(&other));
+        assert!(WdaSession::should_recover_session(&expired));
+        assert!(!WdaSession::should_recover_session(&timeout_err));
+        assert!(!WdaSession::should_recover_session(&other));
     }
 }
