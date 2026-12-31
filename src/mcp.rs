@@ -2,18 +2,20 @@
 //! KyoIDE's build/sign/VM tooling, native `idevice` commands, and full live iPhone
 //! touch/screen control over a reusable keep-alive WebDriverAgent session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::build::backend::{BuildRequest, ProjectManifest, TheosDeployMode};
+use crate::build::diagnostic_parser::strip_ansi_codes;
 use crate::build::orchestrator::{BuildOrchestrator, RunPipelineRequest};
 use crate::config::models::{ProjectConfig, WdaTransport};
 use crate::config::secrets::{KeyringSecretStore, SecretStore};
@@ -30,7 +32,9 @@ use crate::device::wda::{
 use crate::platform::default_build_environment;
 use crate::project::generator::{detect_project_kind, project_profile};
 use crate::project::search::search_in_project;
-use crate::runtime::build_log_file::{global_build_log_path, project_build_log_path};
+use crate::runtime::build_log_file::{
+    BuildProgress, global_build_log_path, parse_build_progress, project_build_log_path,
+};
 use crate::signing::default_signing_engine;
 use crate::signing::engine::{DylibInjection, PatchOptions, SigningEngine};
 use crate::types::{BuildConfiguration, BuildPhase, BuildProfile, DeviceId, HostPath, LogEntry, VmPath};
@@ -41,6 +45,9 @@ use crate::vm::ssh_client::SshBuildClient;
 use crate::vm::ssh_terminal::{XcodeLicenseStatus, check_xcode_license_status};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_TRACKED_BUILD_JOBS: usize = 20;
+const MAX_JOB_LOG_TAIL_LINES: usize = 250;
+const MAX_JOB_DIAGNOSTICS: usize = 100;
 
 #[derive(Default)]
 struct McpWdaState {
@@ -50,6 +57,121 @@ struct McpWdaState {
 fn wda_state() -> &'static Mutex<McpWdaState> {
     static STATE: OnceLock<Mutex<McpWdaState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(McpWdaState::default()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildJobStatus {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl BuildJobStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn is_terminal(self) -> bool {
+        self != Self::Running
+    }
+}
+
+struct BuildJobState {
+    job_id: String,
+    project_path: String,
+    profile: String,
+    target: Option<String>,
+    log_path: String,
+    status: BuildJobStatus,
+    started_at: Instant,
+    finished_elapsed_secs: Option<u64>,
+    current_phase: String,
+    phases: Vec<String>,
+    progress: Option<BuildProgress>,
+    cache_summary: Option<String>,
+    diagnostics: Vec<Value>,
+    log_tail: VecDeque<String>,
+    error: Option<String>,
+    cancel: CancellationToken,
+    notify: Arc<Notify>,
+}
+
+impl BuildJobState {
+    fn snapshot(&self, tail_lines: usize) -> Value {
+        let elapsed_secs = self
+            .finished_elapsed_secs
+            .unwrap_or_else(|| self.started_at.elapsed().as_secs());
+        let tail_start = self.log_tail.len().saturating_sub(tail_lines);
+        let tail: Vec<&str> = self
+            .log_tail
+            .iter()
+            .skip(tail_start)
+            .map(String::as_str)
+            .collect();
+        let progress = self.progress.as_ref().map(|p| {
+            json!({
+                "current": p.current,
+                "total": p.total,
+                "percent": p.percent(),
+                "detail": p.detail,
+            })
+        });
+        json!({
+            "job_id": self.job_id,
+            "ok": self.status == BuildJobStatus::Succeeded,
+            "status": self.status.as_str(),
+            "project_path": self.project_path,
+            "profile": self.profile,
+            "target": self.target,
+            "phase": self.current_phase,
+            "phases": self.phases,
+            "progress": progress,
+            "elapsed_secs": elapsed_secs,
+            "cache_summary": self.cache_summary,
+            "diagnostics_count": self.diagnostics.len(),
+            "diagnostics": self.diagnostics,
+            "error": self.error,
+            "log_path": self.log_path,
+            "log_tail": tail.join("\n"),
+        })
+    }
+}
+
+#[derive(Default)]
+struct BuildJobRegistry {
+    jobs: BTreeMap<String, Arc<Mutex<BuildJobState>>>,
+    order: VecDeque<String>,
+    latest_job_id: Option<String>,
+}
+
+fn build_jobs() -> &'static Mutex<BuildJobRegistry> {
+    static JOBS: OnceLock<Mutex<BuildJobRegistry>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(BuildJobRegistry::default()))
+}
+
+fn next_job_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = chrono::Utc::now().timestamp();
+    format!("build-{n}-{ts}")
+}
+
+fn parse_bazel_cache_summary_line(line: &str) -> Option<String> {
+    let clean = strip_ansi_codes(line);
+    let trimmed = clean.trim();
+    if trimmed.starts_with("INFO:")
+        && (trimmed.contains(" processes:") || trimmed.starts_with("INFO: Elapsed time:"))
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
 }
 
 enum ToolOutput {
@@ -115,7 +237,7 @@ pub fn list_tools() -> Value {
             },
             {
                 "name": "kyo_build_project",
-                "description": "Build an iOS project via KyoIDE's BuildOrchestrator (xtool, theos, anathema_vm, or bazel). Returns artifact path, diagnostics, phases, and log tail.",
+                "description": "Start an iOS build via KyoIDE's BuildOrchestrator (xtool, theos, anathema_vm, or bazel). Defaults to asynchronous background mode (returns job_id immediately so long VM/Bazel builds never hit 3-minute MCP client timeouts). Poll with kyo_build_status and stop with kyo_build_cancel.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -123,9 +245,35 @@ pub fn list_tools() -> Value {
                         "profile": { "type": "string", "enum": ["xtool", "theos", "anathema_vm", "bazel"], "description": "Optional profile override" },
                         "configuration": { "type": "string", "enum": ["debug", "release"], "description": "Build configuration (default debug)" },
                         "target": { "type": "string", "description": "Optional Bazel/Xcode target override" },
-                        "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 600, max 1800)" }
+                        "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Optional extra build flags appended to project extra_build_args" },
+                        "background": { "type": "boolean", "description": "Run asynchronously and return job_id immediately (default true). Set false to wait inline until finished." },
+                        "timeout_secs": { "type": "integer", "description": "Build timeout in seconds (default 3600 for background, 600 for foreground; max 7200)" }
                     },
                     "required": ["path"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "kyo_build_status",
+                "description": "Inspect status, live progress, cache summary, diagnostics, and trailing logs of an asynchronous kyo_build_project job. Supports optional wait_secs long-polling (up to 60s).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string", "description": "Job ID returned by kyo_build_project (omit for latest job, or pass \"all\" to list all jobs)" },
+                        "tail_lines": { "type": "integer", "description": "Number of trailing log lines to return (default 80, max 250)" },
+                        "wait_secs": { "type": "integer", "description": "Optional long-poll duration in seconds (default 0, max 60); returns immediately when the build finishes" }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "kyo_build_cancel",
+                "description": "Cancel a running asynchronous kyo_build_project job and terminate its child/SSH build process.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string", "description": "Job ID to cancel (omit to cancel the latest running job)" }
+                    },
                     "additionalProperties": false
                 }
             },
@@ -394,21 +542,50 @@ pub fn list_tools() -> Value {
 }
 
 /// Runs the headless newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout.
+/// Requests execute concurrently on Tokio tasks so a long-running build or VM call
+/// never blocks `kyo_read_build_log`, `kyo_build_status`, `kyo_vm_exec`, or
+/// `notifications/cancelled`. Exiting stdin cancels all in-flight work cleanly.
 /// Tracing MUST NOT write to stdout while this loop is active.
 pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    let mut line = String::new();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let writer_thread = std::thread::Builder::new()
+        .name("kyo-mcp-stdout".to_owned())
+        .spawn(move || {
+            let mut stdout = std::io::stdout();
+            while let Some(val) = out_rx.blocking_recv() {
+                if let Ok(mut bytes) = serde_json::to_vec(&val) {
+                    bytes.push(b'\n');
+                    if stdout.write_all(&bytes).is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        })?;
 
-    loop {
-        line.clear();
-        let n = {
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<String>();
+    let _reader_thread = std::thread::Builder::new()
+        .name("kyo-mcp-stdin".to_owned())
+        .spawn(move || {
+            let stdin = std::io::stdin();
             let mut lock = stdin.lock();
-            lock.read_line(&mut line)?
-        };
-        if n == 0 {
-            break;
-        }
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match lock.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if in_tx.send(std::mem::take(&mut line)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })?;
+
+    let in_flight: Arc<Mutex<HashMap<String, CancellationToken>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    while let Some(line) = in_rx.recv().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -416,31 +593,86 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                let err_resp = json!({
+                let _ = out_tx.send(json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                });
-                write_json_line(&mut stdout, &err_resp)?;
+                }));
                 continue;
             }
         };
-        if let Some(resp) = handle_jsonrpc_message(&req).await {
-            write_json_line(&mut stdout, &resp)?;
+
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        if method == "notifications/cancelled" {
+            if let Some(req_id) = req.pointer("/params/requestId") {
+                let key = req_id.to_string();
+                if let Some(tok) = in_flight.lock().await.remove(&key) {
+                    tok.cancel();
+                }
+            }
+            continue;
+        }
+
+        let Some(id_val) = req.get("id").cloned() else {
+            continue;
+        };
+        let id_key = id_val.to_string();
+        let req_cancel = CancellationToken::new();
+        in_flight
+            .lock()
+            .await
+            .insert(id_key.clone(), req_cancel.clone());
+
+        let tx = out_tx.clone();
+        let tracker = Arc::clone(&in_flight);
+        tokio::spawn(async move {
+            let resp = handle_jsonrpc_message_with_cancel(&req, req_cancel.clone()).await;
+            tracker.lock().await.remove(&id_key);
+            if !req_cancel.is_cancelled()
+                && let Some(r) = resp
+            {
+                let _ = tx.send(r);
+            }
+        });
+    }
+
+    // Stdin closed: cancel all in-flight RPCs, running build jobs, and cached WDA session.
+    {
+        let mut active = in_flight.lock().await;
+        for (_, tok) in active.drain() {
+            tok.cancel();
         }
     }
+    cancel_all_build_jobs().await;
+    if let Some((_, _, mut s)) = wda_state().lock().await.session.take() {
+        let _ = tokio::time::timeout(Duration::from_millis(500), s.close()).await;
+    }
+    drop(out_tx);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = writer_thread.join();
+    })
+    .await;
     Ok(())
 }
 
-fn write_json_line(stdout: &mut std::io::Stdout, value: &Value) -> anyhow::Result<()> {
-    let mut bytes = serde_json::to_vec(value)?;
-    bytes.push(b'\n');
-    stdout.write_all(&bytes)?;
-    stdout.flush()?;
-    Ok(())
+async fn cancel_all_build_jobs() {
+    let jobs: Vec<Arc<Mutex<BuildJobState>>> = {
+        let reg = build_jobs().lock().await;
+        reg.jobs.values().cloned().collect()
+    };
+    for job in jobs {
+        job.lock().await.cancel.cancel();
+    }
 }
 
 pub async fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
+    handle_jsonrpc_message_with_cancel(req, CancellationToken::new()).await
+}
+
+pub async fn handle_jsonrpc_message_with_cancel(
+    req: &Value,
+    cancel: CancellationToken,
+) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id = req.get("id").cloned()?;
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -459,7 +691,7 @@ pub async fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            Ok(call_tool(name, &args).await)
+            Ok(call_tool(name, &args, cancel).await)
         }
         other => Err((-32601, format!("Method not found: {other}"))),
     };
@@ -474,21 +706,23 @@ pub async fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
     })
 }
 
-async fn call_tool(name: &str, args: &Value) -> Value {
+async fn call_tool(name: &str, args: &Value, cancel: CancellationToken) -> Value {
     let res = match name {
         "kyo_status" => tool_status().await.map(ToolOutput::Json),
         "kyo_list_recent_projects" => tool_list_recent_projects().map(ToolOutput::Json),
         "kyo_detect_project" => tool_detect_project(args).map(ToolOutput::Json),
         "kyo_search_project" => tool_search_project(args).map(ToolOutput::Json),
-        "kyo_build_project" => tool_build_project(args).await.map(ToolOutput::Json),
+        "kyo_build_project" => tool_build_project(args, cancel).await.map(ToolOutput::Json),
+        "kyo_build_status" => tool_build_status(args, cancel).await.map(ToolOutput::Json),
+        "kyo_build_cancel" => tool_build_cancel(args).await.map(ToolOutput::Json),
         "kyo_read_build_log" => tool_read_build_log(args).map(ToolOutput::Json),
-        "kyo_sign_ipa" => tool_sign_ipa(args).await.map(ToolOutput::Json),
+        "kyo_sign_ipa" => tool_sign_ipa(args, cancel).await.map(ToolOutput::Json),
         "kyo_list_devices" => tool_list_devices().await.map(ToolOutput::Json),
         "kyo_device_apps" => tool_device_apps(args).await.map(ToolOutput::Json),
-        "kyo_device_install_ipa" => tool_device_install_ipa(args).await.map(ToolOutput::Json),
+        "kyo_device_install_ipa" => tool_device_install_ipa(args, cancel).await.map(ToolOutput::Json),
         "kyo_device_uninstall_app" => tool_device_uninstall_app(args).await.map(ToolOutput::Json),
         "kyo_device_launch_app" => tool_device_launch_app(args).await.map(ToolOutput::Json),
-        "kyo_device_syslog" => tool_device_syslog(args).await.map(ToolOutput::Json),
+        "kyo_device_syslog" => tool_device_syslog(args, cancel).await.map(ToolOutput::Json),
         "kyo_device_power" => tool_device_power(args).await.map(ToolOutput::Json),
         "kyo_phone_status" => tool_phone_status(args).await.map(ToolOutput::Json),
         "kyo_phone_screenshot" => tool_phone_screenshot(args).await,
@@ -499,7 +733,7 @@ async fn call_tool(name: &str, args: &Value) -> Value {
         "kyo_phone_type" => tool_phone_type(args).await.map(ToolOutput::Json),
         "kyo_phone_button" => tool_phone_button(args).await.map(ToolOutput::Json),
         "kyo_xcode_license_status" => tool_xcode_license_status().await.map(ToolOutput::Json),
-        "kyo_vm_exec" => tool_vm_exec(args).await.map(ToolOutput::Json),
+        "kyo_vm_exec" => tool_vm_exec(args, cancel).await.map(ToolOutput::Json),
         other => Err(format!("Unknown tool: {other}")),
     };
     match res {
@@ -755,16 +989,21 @@ fn tool_search_project(args: &Value) -> Result<Value, String> {
     Ok(json!({ "total_hits": total, "hits": items }))
 }
 
-async fn tool_build_project(args: &Value) -> Result<Value, String> {
+async fn tool_build_project(args: &Value, req_cancel: CancellationToken) -> Result<Value, String> {
     let path_str = args
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| "Missing required argument: path".to_owned())?;
+    let background = args
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let default_timeout = if background { 3600 } else { 600 };
     let timeout_s = args
         .get("timeout_secs")
         .and_then(Value::as_u64)
-        .unwrap_or(600)
-        .clamp(10, 1800);
+        .unwrap_or(default_timeout)
+        .clamp(10, 7200);
     let root = HostPath(
         Path::new(path_str)
             .canonicalize()
@@ -793,6 +1032,14 @@ async fn tool_build_project(args: &Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
         .or(proj_cfg.bazel_target);
+    let mut extra_args = proj_cfg.extra_build_args;
+    if let Some(arr) = args.get("extra_args").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(flag) = item.as_str() {
+                extra_args.push(flag.to_owned());
+            }
+        }
+    }
     let proj_name = root
         .as_path()
         .file_name()
@@ -841,7 +1088,7 @@ async fn tool_build_project(args: &Value) -> Result<Value, String> {
             },
             profile,
             configuration,
-            target,
+            target: target.clone(),
             theos_mode: (profile == BuildProfile::Theos).then(|| {
                 if has_control {
                     TheosDeployMode::JailbrokenDeb {
@@ -859,7 +1106,7 @@ async fn tool_build_project(args: &Value) -> Result<Value, String> {
                 }
             }),
             bazel_remote_in_vm: profile == BuildProfile::Bazel && proj_cfg.bazel_remote_in_vm,
-            extra_args: proj_cfg.extra_build_args,
+            extra_args,
         },
         device_id: None,
         device_name: None,
@@ -869,57 +1116,296 @@ async fn tool_build_project(args: &Value) -> Result<Value, String> {
         jailbreak_ssh: None,
     };
 
-    let (log_tx, log_rx) = flume::bounded::<LogEntry>(4096);
-    let (diag_tx, diag_rx) =
-        flume::bounded::<crate::build::backend::ParsedCompilerDiagnostic>(512);
-    let (phase_tx, phase_rx) = flume::bounded::<BuildPhase>(64);
-    let cancel = CancellationToken::new();
+    let job_id = next_job_id();
+    let log_path = project_build_log_path(&root).to_lossy_string();
+    let job_cancel = CancellationToken::new();
+    let notify = Arc::new(Notify::new());
+    let state = Arc::new(Mutex::new(BuildJobState {
+        job_id: job_id.clone(),
+        project_path: root.to_lossy_string(),
+        profile: format!("{profile:?}"),
+        target: target.clone(),
+        log_path: log_path.clone(),
+        status: BuildJobStatus::Running,
+        started_at: Instant::now(),
+        finished_elapsed_secs: None,
+        current_phase: "Starting...".to_owned(),
+        phases: Vec::new(),
+        progress: None,
+        cache_summary: None,
+        diagnostics: Vec::new(),
+        log_tail: VecDeque::with_capacity(MAX_JOB_LOG_TAIL_LINES),
+        error: None,
+        cancel: job_cancel.clone(),
+        notify: Arc::clone(&notify),
+    }));
 
-    let res = tokio::time::timeout(
-        Duration::from_secs(timeout_s),
-        orchestrator.run(req, log_tx, diag_tx, phase_tx, cancel.clone()),
-    )
-    .await;
-
-    let mut phases = Vec::new();
-    while let Ok(p) = phase_rx.try_recv() {
-        phases.push(p.label().to_owned());
-    }
-    let mut diags = Vec::new();
-    while let Ok(d) = diag_rx.try_recv() {
-        diags.push(json!({ "severity": format!("{:?}", d.severity), "raw": d.raw }));
-    }
-    let mut log_tail = Vec::new();
-    while let Ok(entry) = log_rx.try_recv() {
-        log_tail.push(entry.message);
-        if log_tail.len() > 80 {
-            log_tail.remove(0);
+    {
+        let mut reg = build_jobs().lock().await;
+        reg.jobs.insert(job_id.clone(), Arc::clone(&state));
+        reg.order.push_back(job_id.clone());
+        reg.latest_job_id = Some(job_id.clone());
+        while reg.order.len() > MAX_TRACKED_BUILD_JOBS {
+            if let Some(oldest) = reg.order.front().cloned() {
+                let removable = if let Some(j) = reg.jobs.get(&oldest) {
+                    j.try_lock().is_ok_and(|g| g.status.is_terminal())
+                } else {
+                    true
+                };
+                if removable {
+                    reg.order.pop_front();
+                    reg.jobs.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
         }
     }
 
-    match res {
-        Ok(Ok(())) => Ok(json!({
+    let bg_state = Arc::clone(&state);
+    let bg_cancel = job_cancel.clone();
+    let bg_notify = Arc::clone(&notify);
+    tokio::spawn(async move {
+        let (log_tx, log_rx) = flume::bounded::<LogEntry>(4096);
+        let (diag_tx, diag_rx) =
+            flume::bounded::<crate::build::backend::ParsedCompilerDiagnostic>(512);
+        let (phase_tx, phase_rx) = flume::bounded::<BuildPhase>(64);
+
+        // Drain all three channels concurrently so the build can never stall on bounded queues.
+        let log_state = Arc::clone(&bg_state);
+        let log_drainer = tokio::spawn(async move {
+            while let Ok(entry) = log_rx.recv_async().await {
+                let msg = entry.message;
+                let parsed_prog = parse_build_progress(&msg);
+                let parsed_cache = parse_bazel_cache_summary_line(&msg);
+                let mut g = log_state.lock().await;
+                if let Some(p) = parsed_prog {
+                    g.progress = Some(p);
+                }
+                if let Some(cs) = parsed_cache {
+                    if let Some(ref mut existing) = g.cache_summary {
+                        if !existing.contains(&cs) {
+                            existing.push_str(" | ");
+                            existing.push_str(&cs);
+                        }
+                    } else {
+                        g.cache_summary = Some(cs);
+                    }
+                }
+                if g.log_tail.len() >= MAX_JOB_LOG_TAIL_LINES {
+                    g.log_tail.pop_front();
+                }
+                g.log_tail.push_back(msg);
+            }
+        });
+        let diag_state = Arc::clone(&bg_state);
+        let diag_drainer = tokio::spawn(async move {
+            while let Ok(d) = diag_rx.recv_async().await {
+                let mut g = diag_state.lock().await;
+                if g.diagnostics.len() >= MAX_JOB_DIAGNOSTICS {
+                    g.diagnostics.remove(0);
+                }
+                g.diagnostics.push(json!({
+                    "severity": format!("{:?}", d.severity),
+                    "raw": d.raw
+                }));
+            }
+        });
+        let phase_state = Arc::clone(&bg_state);
+        let phase_drainer = tokio::spawn(async move {
+            while let Ok(p) = phase_rx.recv_async().await {
+                let label = p.label().to_owned();
+                let mut g = phase_state.lock().await;
+                g.current_phase = label.clone();
+                g.phases.push(label);
+            }
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(timeout_s),
+            orchestrator.run(req, log_tx, diag_tx, phase_tx, bg_cancel.clone()),
+        )
+        .await;
+        if res.is_err() {
+            bg_cancel.cancel();
+        }
+        let _ = log_drainer.await;
+        let _ = diag_drainer.await;
+        let _ = phase_drainer.await;
+
+        let mut g = bg_state.lock().await;
+        g.finished_elapsed_secs = Some(g.started_at.elapsed().as_secs());
+        match res {
+            Ok(Ok(())) => {
+                g.status = BuildJobStatus::Succeeded;
+                g.current_phase = "Succeeded".to_owned();
+            }
+            Ok(Err(err)) if err.is_cancelled() => {
+                g.status = BuildJobStatus::Cancelled;
+                g.current_phase = "Cancelled".to_owned();
+                g.error = Some("Build cancelled.".to_owned());
+            }
+            Ok(Err(err)) => {
+                g.status = BuildJobStatus::Failed;
+                g.current_phase = "Failed".to_owned();
+                g.error = Some(err.to_string());
+            }
+            Err(_) => {
+                g.status = BuildJobStatus::Failed;
+                g.current_phase = "Timed out".to_owned();
+                g.error = Some(format!("Build timed out after {timeout_s}s"));
+            }
+        }
+        drop(g);
+        bg_notify.notify_waiters();
+    });
+
+    if background {
+        return Ok(json!({
             "ok": true,
+            "job_id": job_id,
+            "status": "running",
             "profile": format!("{profile:?}"),
-            "phases": phases,
-            "diagnostics": diags,
-            "log_path": project_build_log_path(&root).to_lossy_string(),
-            "log_tail": log_tail.join("\n"),
-        })),
-        Ok(Err(err)) => Ok(json!({
-            "ok": false,
-            "error": err.to_string(),
-            "profile": format!("{profile:?}"),
-            "phases": phases,
-            "diagnostics": diags,
-            "log_path": project_build_log_path(&root).to_lossy_string(),
-            "log_tail": log_tail.join("\n"),
-        })),
-        Err(_) => {
-            cancel.cancel();
-            Err(format!("Build timed out after {timeout_s}s"))
+            "target": target,
+            "log_path": log_path,
+            "hint": "Poll progress with kyo_build_status(job_id, wait_secs=30) or stop with kyo_build_cancel(job_id)."
+        }));
+    }
+
+    // Foreground wait mode: cancel the build if the MCP client cancels this request.
+    loop {
+        let notified = notify.notified();
+        {
+            let g = state.lock().await;
+            if g.status.is_terminal() {
+                return Ok(g.snapshot(120));
+            }
+        }
+        tokio::select! {
+            _ = req_cancel.cancelled() => {
+                job_cancel.cancel();
+                return Err("Build request cancelled by MCP client.".to_owned());
+            }
+            _ = notified => {}
         }
     }
+}
+
+async fn tool_build_status(args: &Value, req_cancel: CancellationToken) -> Result<Value, String> {
+    let tail_lines = args
+        .get("tail_lines")
+        .and_then(Value::as_u64)
+        .unwrap_or(80)
+        .clamp(1, MAX_JOB_LOG_TAIL_LINES as u64) as usize;
+    let wait_secs = args
+        .get("wait_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(60);
+    let requested = args
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if requested == Some("all") {
+        let jobs: Vec<Arc<Mutex<BuildJobState>>> = {
+            let reg = build_jobs().lock().await;
+            reg.order
+                .iter()
+                .filter_map(|id| reg.jobs.get(id).cloned())
+                .collect()
+        };
+        let mut items = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let g = job.lock().await;
+            items.push(json!({
+                "job_id": g.job_id,
+                "status": g.status.as_str(),
+                "profile": g.profile,
+                "project_path": g.project_path,
+                "phase": g.current_phase,
+                "elapsed_secs": g.finished_elapsed_secs.unwrap_or_else(|| g.started_at.elapsed().as_secs()),
+            }));
+        }
+        return Ok(json!({ "jobs": items }));
+    }
+
+    let job = {
+        let reg = build_jobs().lock().await;
+        let id = requested
+            .map(str::to_owned)
+            .or_else(|| reg.latest_job_id.clone())
+            .ok_or_else(|| "No build jobs have been started in this MCP session.".to_owned())?;
+        reg.jobs
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown build job_id: {id}"))?
+    };
+
+    if wait_secs > 0 {
+        let notify = {
+            let g = job.lock().await;
+            if g.status.is_terminal() {
+                return Ok(g.snapshot(tail_lines));
+            }
+            Arc::clone(&g.notify)
+        };
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        loop {
+            let notified = notify.notified();
+            {
+                let g = job.lock().await;
+                if g.status.is_terminal() {
+                    return Ok(g.snapshot(tail_lines));
+                }
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            tokio::select! {
+                _ = req_cancel.cancelled() => break,
+                _ = notified => {}
+                _ = tokio::time::sleep(rem) => break,
+            }
+        }
+    }
+
+    let g = job.lock().await;
+    Ok(g.snapshot(tail_lines))
+}
+
+async fn tool_build_cancel(args: &Value) -> Result<Value, String> {
+    let requested = args
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let job = {
+        let reg = build_jobs().lock().await;
+        let id = requested
+            .map(str::to_owned)
+            .or_else(|| reg.latest_job_id.clone())
+            .ok_or_else(|| "No build jobs found to cancel.".to_owned())?;
+        reg.jobs
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown build job_id: {id}"))?
+    };
+
+    let (job_id, status_str) = {
+        let g = job.lock().await;
+        g.cancel.cancel();
+        let st = if g.status.is_terminal() {
+            g.status.as_str()
+        } else {
+            "cancelling"
+        };
+        (g.job_id.clone(), st)
+    };
+    Ok(json!({ "ok": true, "job_id": job_id, "status": status_str }))
 }
 
 fn tool_read_build_log(args: &Value) -> Result<Value, String> {
@@ -944,7 +1430,7 @@ fn tool_read_build_log(args: &Value) -> Result<Value, String> {
     }))
 }
 
-async fn tool_sign_ipa(args: &Value) -> Result<Value, String> {
+async fn tool_sign_ipa(args: &Value, cancel: CancellationToken) -> Result<Value, String> {
     let input = args
         .get("input_path")
         .and_then(Value::as_str)
@@ -991,7 +1477,7 @@ async fn tool_sign_ipa(args: &Value) -> Result<Value, String> {
             &password,
             &profile,
             &options,
-            CancellationToken::new(),
+            cancel,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -1046,7 +1532,7 @@ async fn tool_device_apps(args: &Value) -> Result<Value, String> {
     }))
 }
 
-async fn tool_device_install_ipa(args: &Value) -> Result<Value, String> {
+async fn tool_device_install_ipa(args: &Value, cancel: CancellationToken) -> Result<Value, String> {
     let ipa_path = args
         .get("ipa_path")
         .and_then(Value::as_str)
@@ -1058,7 +1544,7 @@ async fn tool_device_install_ipa(args: &Value) -> Result<Value, String> {
         &udid,
         &HostPath(Path::new(ipa_path).to_path_buf()),
         tx,
-        CancellationToken::new(),
+        cancel,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -1102,7 +1588,7 @@ async fn tool_device_launch_app(args: &Value) -> Result<Value, String> {
     Ok(json!({ "ok": true, "udid": udid.as_str(), "bundle_id": bundle_id, "pid": pid, "via": "idevice" }))
 }
 
-async fn tool_device_syslog(args: &Value) -> Result<Value, String> {
+async fn tool_device_syslog(args: &Value, req_cancel: CancellationToken) -> Result<Value, String> {
     let udid = resolve_target_udid(args.get("udid").and_then(Value::as_str)).await?;
     let filter = args.get("process").and_then(Value::as_str).map(ToOwned::to_owned);
     let secs = args
@@ -1116,14 +1602,17 @@ async fn tool_device_syslog(args: &Value) -> Result<Value, String> {
         .unwrap_or(120)
         .clamp(1, 500) as usize;
     let (tx, rx) = flume::bounded::<LogEntry>(max_lines.max(64));
-    let cancel = CancellationToken::new();
+    let cancel = req_cancel.child_token();
     let task_cancel = cancel.clone();
     let task_udid = udid.clone();
     let handle = tokio::spawn(async move {
         let mgr = IdeviceManager::new();
         let _ = mgr.stream_syslog(&task_udid, filter, tx, task_cancel).await;
     });
-    tokio::time::sleep(Duration::from_secs(secs)).await;
+    tokio::select! {
+        _ = req_cancel.cancelled() => {}
+        _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+    }
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
     let mut lines = Vec::new();
@@ -1389,7 +1878,7 @@ async fn tool_xcode_license_status() -> Result<Value, String> {
     Ok(json!({ "status": label }))
 }
 
-async fn tool_vm_exec(args: &Value) -> Result<Value, String> {
+async fn tool_vm_exec(args: &Value, req_cancel: CancellationToken) -> Result<Value, String> {
     let command = args
         .get("command")
         .and_then(Value::as_str)
@@ -1402,9 +1891,21 @@ async fn tool_vm_exec(args: &Value) -> Result<Value, String> {
         .clamp(1, 600);
 
     let (ssh, _) = build_vm_ssh_client()?;
-    let (log_tx, log_rx) = flume::bounded::<LogEntry>(1024);
-    let cancel = CancellationToken::new();
+    let (log_tx, log_rx) = flume::bounded::<LogEntry>(2048);
+    let cancel = req_cancel.child_token();
     let env = BTreeMap::new();
+
+    // Drain log_rx concurrently so verbose VM commands never fill the bounded channel.
+    let drainer = tokio::spawn(async move {
+        let mut lines = VecDeque::with_capacity(512);
+        while let Ok(entry) = log_rx.recv_async().await {
+            if lines.len() >= 2000 {
+                lines.pop_front();
+            }
+            lines.push_back(entry.message);
+        }
+        lines.into_iter().collect::<Vec<_>>()
+    });
 
     let res = tokio::time::timeout(
         Duration::from_secs(timeout_s),
@@ -1415,17 +1916,18 @@ async fn tool_vm_exec(args: &Value) -> Result<Value, String> {
 
     let out = match res {
         Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(e.to_string()),
+        Ok(Err(e)) => {
+            let _ = drainer.await;
+            return Err(e.to_string());
+        }
         Err(_) => {
             cancel.cancel();
+            let _ = drainer.await;
             return Err(format!("Command timed out after {timeout_s}s"));
         }
     };
 
-    let mut lines = Vec::new();
-    while let Ok(entry) = log_rx.try_recv() {
-        lines.push(entry.message);
-    }
+    let lines = drainer.await.unwrap_or_default();
     let output = if lines.is_empty() {
         out.stdout_tail
     } else {
@@ -1462,7 +1964,7 @@ mod tests {
         .await
         .expect("reply");
         let tools = list["result"]["tools"].as_array().expect("tools");
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 26);
         for required in [
             "kyo_vm_exec",
             "kyo_list_devices",
@@ -1474,6 +1976,8 @@ mod tests {
             "kyo_phone_type",
             "kyo_phone_button",
             "kyo_build_project",
+            "kyo_build_status",
+            "kyo_build_cancel",
             "kyo_sign_ipa",
             "kyo_device_syslog",
             "kyo_search_project",
@@ -1510,5 +2014,30 @@ mod tests {
         let cfg = build_mcp_config_json(Path::new("/usr/local/bin/kyo-ide"));
         let parsed: Value = serde_json::from_str(&cfg).expect("json");
         assert_eq!(parsed["mcpServers"]["kyoide"]["args"][0], "--mcp");
+    }
+
+    #[test]
+    fn parses_bazel_cache_summary_lines() {
+        assert!(parse_bazel_cache_summary_line("INFO: 12186 processes: 9400 disk cache hit, 2786 local.").is_some());
+        assert!(parse_bazel_cache_summary_line("\u{1b}[32mINFO:\u{1b}[0m Elapsed time: 184.210s").is_some());
+        assert!(parse_bazel_cache_summary_line("[12 / 100] Compiling Foo.swift").is_none());
+    }
+
+    #[tokio::test]
+    async fn build_status_all_returns_jobs_list_without_hanging() {
+        let resp = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "kyo_build_status",
+                "arguments": { "job_id": "all" }
+            }
+        }))
+        .await
+        .expect("reply");
+        assert_eq!(resp["result"]["isError"], false);
+        let text = resp["result"]["content"][0]["text"].as_str().expect("text");
+        assert!(text.contains("\"jobs\""), "{text}");
     }
 }
