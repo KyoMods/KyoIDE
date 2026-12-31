@@ -227,15 +227,16 @@ impl XcodeComponentId {
         }
     }
 
-    /// Returns the `xcodebuild` command to download and install this item, or `None` if bundled.
-    pub fn download_command(self) -> Option<&'static str> {
+    /// Returns the `xcodebuild` CLI arguments to download and install this item,
+    /// or `None` if bundled inside `Xcode.app`.
+    pub fn download_args(self) -> Option<&'static str> {
         match self {
             Self::MacOsSdk => None,
-            Self::MetalToolchain => Some("xcodebuild -downloadComponent MetalToolchain"),
-            Self::Ios => Some("xcodebuild -downloadPlatform iOS"),
-            Self::WatchOs => Some("xcodebuild -downloadPlatform watchOS"),
-            Self::TvOs => Some("xcodebuild -downloadPlatform tvOS"),
-            Self::VisionOs => Some("xcodebuild -downloadPlatform visionOS"),
+            Self::MetalToolchain => Some("-downloadComponent MetalToolchain"),
+            Self::Ios => Some("-downloadPlatform iOS"),
+            Self::WatchOs => Some("-downloadPlatform watchOS"),
+            Self::TvOs => Some("-downloadPlatform tvOS"),
+            Self::VisionOs => Some("-downloadPlatform visionOS"),
         }
     }
 
@@ -296,32 +297,56 @@ pub struct ExtraSdkInfo {
     pub identifier: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MobileAssetStatus {
+    #[default]
+    Unknown,
+    Available,
+    DisabledInVm,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct XcodeCatalog {
     pub xcode_version: Option<String>,
     pub items: Vec<XcodeComponentStatus>,
     pub extra_sdks: Vec<ExtraSdkInfo>,
+    pub mobile_asset_status: MobileAssetStatus,
 }
 
 const PROBE_MARK_XCODE: &str = "===KYO_XCODE===";
 const PROBE_MARK_SDKS: &str = "===KYO_SDKS===";
 const PROBE_MARK_METAL: &str = "===KYO_METAL===";
+const PROBE_MARK_METAL_FS: &str = "===KYO_METAL_FS===";
 const PROBE_MARK_RUNTIMES: &str = "===KYO_RUNTIMES===";
+const PROBE_MARK_MOBILEASSET: &str = "===KYO_MOBILEASSET===";
 
-/// Shell script inspecting Xcode version, installed SDKs, Metal Toolchain status,
-/// and installed Simulator runtimes in a single SSH round-trip.
+/// Shell script inspecting Xcode version, installed SDKs, Metal Toolchain status
+/// (both via MobileAsset and via `xcrun metal --version` fallback for VMs where
+/// `mobileassetd` is disabled), Simulator runtimes, and `mobileassetd` state.
+/// Uses single-quoted markers so `zsh` never treats `===...` as `EQUALS` expansion.
 pub fn build_probe_components_command() -> &'static str {
     concat!(
         "DEV=\"${DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)}\"; ",
         "export DEVELOPER_DIR=\"$DEV\"; ",
-        "echo ===KYO_XCODE===; ",
+        "printf '%s\\n' '===KYO_XCODE==='; ",
         "\"$DEV/usr/bin/xcodebuild\" -version 2>/dev/null || true; ",
-        "echo ===KYO_SDKS===; ",
+        "printf '%s\\n' '===KYO_SDKS==='; ",
         "\"$DEV/usr/bin/xcodebuild\" -showsdks 2>/dev/null || true; ",
-        "echo ===KYO_METAL===; ",
+        "printf '%s\\n' '===KYO_METAL==='; ",
         "\"$DEV/usr/bin/xcodebuild\" -showComponent MetalToolchain 2>/dev/null || true; ",
-        "echo ===KYO_RUNTIMES===; ",
-        "xcrun simctl runtime list -j 2>/dev/null || true"
+        "printf '%s\\n' '===KYO_METAL_FS==='; ",
+        "if xcrun metal --version >/dev/null 2>&1; then ",
+        "echo 'METAL_OK=1'; ",
+        "xcrun metal --version 2>&1 | head -n 1 || true; ",
+        "plutil -extract Identifier raw \"$DEV/Toolchains/Metal.xctoolchain/ToolchainInfo.plist\" 2>/dev/null || true; ",
+        "else echo 'METAL_OK=0'; fi; ",
+        "printf '%s\\n' '===KYO_RUNTIMES==='; ",
+        "xcrun simctl runtime list -j 2>/dev/null || true; ",
+        "printf '%s\\n' '===KYO_MOBILEASSET==='; ",
+        "if launchctl print system/com.apple.mobileassetd >/dev/null 2>&1; then echo 'running'; ",
+        "elif [ -f /System/Library/LaunchDaemons/com.apple.mobileassetd.plist.off ]; then echo 'disabled_off'; ",
+        "elif [ -f /System/Library/LaunchDaemons/com.apple.mobileassetd.plist ]; then echo 'stopped'; ",
+        "else echo 'disabled_off'; fi"
     )
 }
 
@@ -359,30 +384,117 @@ fn parse_sdks_section(section: &str) -> Vec<(String, String)> {
     out
 }
 
-fn parse_metal_status(section: &str) -> XcodeInstallState {
-    let lower = section.to_ascii_lowercase();
+fn parse_metal_status(metal_sec: &str, metal_fs_sec: &str) -> XcodeInstallState {
+    let lower = metal_sec.to_ascii_lowercase();
     let installed = lower
         .lines()
         .any(|l| l.trim().starts_with("status:") && l.contains("installed") && !l.contains("not installed"));
-    if !installed {
-        return XcodeInstallState::NotInstalled;
+    if installed {
+        let build_ver = metal_sec
+            .lines()
+            .find_map(|l| {
+                let trimmed = l.trim();
+                trimmed
+                    .strip_prefix("Build Version:")
+                    .or_else(|| trimmed.strip_prefix("build version:"))
+                    .map(|v| v.trim().to_owned())
+            })
+            .filter(|v| !v.is_empty());
+        return XcodeInstallState::Installed {
+            detail: match build_ver {
+                Some(v) => format!("Installed ({v})"),
+                None => "Installed".to_owned(),
+            },
+        };
     }
-    let build_ver = section
-        .lines()
-        .find_map(|l| {
-            let trimmed = l.trim();
-            trimmed
-                .strip_prefix("Build Version:")
-                .or_else(|| trimmed.strip_prefix("build version:"))
-                .map(|v| v.trim().to_owned())
-        })
-        .filter(|v| !v.is_empty());
-    XcodeInstallState::Installed {
-        detail: match build_ver {
-            Some(v) => format!("Installed ({v})"),
-            None => "Installed".to_owned(),
-        },
+
+    let fs_ok = metal_fs_sec.lines().any(|l| l.trim() == "METAL_OK=1");
+    if fs_ok {
+        let ver = metal_fs_sec
+            .lines()
+            .find_map(|l| {
+                let trimmed = l.trim();
+                trimmed
+                    .strip_prefix("Apple metal version ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                metal_fs_sec.lines().find_map(|l| {
+                    let trimmed = l.trim();
+                    trimmed
+                        .strip_prefix("com.apple.dt.toolchain.Metal.")
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                })
+            });
+        return XcodeInstallState::Installed {
+            detail: match ver {
+                Some(v) => format!("Installed ({v})"),
+                None => "Installed".to_owned(),
+            },
+        };
     }
+
+    XcodeInstallState::NotInstalled
+}
+
+fn parse_mobile_asset_status(section: &str) -> MobileAssetStatus {
+    match section.lines().map(str::trim).find(|l| !l.is_empty()) {
+        Some("running" | "stopped") => MobileAssetStatus::Available,
+        Some("disabled_off") => MobileAssetStatus::DisabledInVm,
+        _ => MobileAssetStatus::Unknown,
+    }
+}
+
+fn normalize_runtime_platform(entry: &Value) -> Option<&'static str> {
+    if let Some(p) = entry.get("platform").and_then(Value::as_str) {
+        let lower = p.to_ascii_lowercase();
+        if lower.contains("ios") || lower.contains("iphone") {
+            return Some("iOS");
+        }
+        if lower.contains("watch") {
+            return Some("watchOS");
+        }
+        if lower.contains("tv") {
+            return Some("tvOS");
+        }
+        if lower.contains("vision") || lower.contains("xr") {
+            return Some("visionOS");
+        }
+    }
+    if let Some(pid) = entry.get("platformIdentifier").and_then(Value::as_str) {
+        let lower = pid.to_ascii_lowercase();
+        if lower.contains("iphonesimulator") {
+            return Some("iOS");
+        }
+        if lower.contains("watchsimulator") {
+            return Some("watchOS");
+        }
+        if lower.contains("appletvsimulator") {
+            return Some("tvOS");
+        }
+        if lower.contains("xrsimulator") {
+            return Some("visionOS");
+        }
+    }
+    if let Some(rid) = entry.get("runtimeIdentifier").and_then(Value::as_str) {
+        let lower = rid.to_ascii_lowercase();
+        if lower.contains(".ios-") {
+            return Some("iOS");
+        }
+        if lower.contains(".watchos-") {
+            return Some("watchOS");
+        }
+        if lower.contains(".tvos-") {
+            return Some("tvOS");
+        }
+        if lower.contains(".xros-") || lower.contains(".visionos-") {
+            return Some("visionOS");
+        }
+    }
+    None
 }
 
 fn parse_ready_runtimes(section: &str) -> Vec<(String, String)> {
@@ -395,10 +507,11 @@ fn parse_ready_runtimes(section: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for entry in obj.values() {
         let state = entry.get("state").and_then(Value::as_str).unwrap_or("");
-        let platform = entry.get("platform").and_then(Value::as_str).unwrap_or("");
         let version = entry.get("version").and_then(Value::as_str).unwrap_or("");
-        if !platform.is_empty()
-            && !version.is_empty()
+        let Some(platform) = normalize_runtime_platform(entry) else {
+            continue;
+        };
+        if !version.is_empty()
             && (state.eq_ignore_ascii_case("Ready")
                 || entry.get("isAvailable").and_then(Value::as_bool) == Some(true))
         {
@@ -410,10 +523,39 @@ fn parse_ready_runtimes(section: &str) -> Vec<(String, String)> {
 
 /// Parses the combined output of [`build_probe_components_command`] into a typed catalog.
 pub fn parse_xcode_catalog(raw: &str) -> XcodeCatalog {
-    let xcode_sec = split_probe_section(raw, PROBE_MARK_XCODE, &[PROBE_MARK_SDKS, PROBE_MARK_METAL, PROBE_MARK_RUNTIMES]);
-    let sdks_sec = split_probe_section(raw, PROBE_MARK_SDKS, &[PROBE_MARK_METAL, PROBE_MARK_RUNTIMES]);
-    let metal_sec = split_probe_section(raw, PROBE_MARK_METAL, &[PROBE_MARK_RUNTIMES]);
-    let rt_sec = split_probe_section(raw, PROBE_MARK_RUNTIMES, &[]);
+    let xcode_sec = split_probe_section(
+        raw,
+        PROBE_MARK_XCODE,
+        &[
+            PROBE_MARK_SDKS,
+            PROBE_MARK_METAL,
+            PROBE_MARK_METAL_FS,
+            PROBE_MARK_RUNTIMES,
+            PROBE_MARK_MOBILEASSET,
+        ],
+    );
+    let sdks_sec = split_probe_section(
+        raw,
+        PROBE_MARK_SDKS,
+        &[
+            PROBE_MARK_METAL,
+            PROBE_MARK_METAL_FS,
+            PROBE_MARK_RUNTIMES,
+            PROBE_MARK_MOBILEASSET,
+        ],
+    );
+    let metal_sec = split_probe_section(
+        raw,
+        PROBE_MARK_METAL,
+        &[PROBE_MARK_METAL_FS, PROBE_MARK_RUNTIMES, PROBE_MARK_MOBILEASSET],
+    );
+    let metal_fs_sec = split_probe_section(
+        raw,
+        PROBE_MARK_METAL_FS,
+        &[PROBE_MARK_RUNTIMES, PROBE_MARK_MOBILEASSET],
+    );
+    let rt_sec = split_probe_section(raw, PROBE_MARK_RUNTIMES, &[PROBE_MARK_MOBILEASSET]);
+    let mobile_asset_sec = split_probe_section(raw, PROBE_MARK_MOBILEASSET, &[]);
 
     let xcode_version = xcode_sec
         .lines()
@@ -428,21 +570,22 @@ pub fn parse_xcode_catalog(raw: &str) -> XcodeCatalog {
         .flat_map(|id| id.sdk_prefixes().iter().chain(id.sim_prefixes().iter()).copied())
         .collect();
 
-    let extra_sdks = sdks
-        .iter()
-        .filter(|(_, sdk_id)| {
-            let lower = sdk_id.to_ascii_lowercase();
-            !known_prefixes.iter().any(|p| lower.starts_with(p))
-        })
-        .map(|(name, identifier)| ExtraSdkInfo {
-            name: if name.is_empty() {
-                identifier.clone()
-            } else {
-                name.clone()
-            },
-            identifier: identifier.clone(),
-        })
-        .collect();
+    let mut extra_sdks: Vec<ExtraSdkInfo> = Vec::new();
+    for (name, identifier) in &sdks {
+        let lower = identifier.to_ascii_lowercase();
+        if !known_prefixes.iter().any(|p| lower.starts_with(p))
+            && !extra_sdks.iter().any(|s| s.identifier == *identifier)
+        {
+            extra_sdks.push(ExtraSdkInfo {
+                name: if name.is_empty() {
+                    identifier.clone()
+                } else {
+                    name.clone()
+                },
+                identifier: identifier.clone(),
+            });
+        }
+    }
 
     let mut items = Vec::with_capacity(XcodeComponentId::ALL.len());
     for id in XcodeComponentId::ALL {
@@ -458,7 +601,7 @@ pub fn parse_xcode_catalog(raw: &str) -> XcodeCatalog {
                     None => XcodeInstallState::NotInstalled,
                 }
             }
-            XcodeComponentId::MetalToolchain => parse_metal_status(metal_sec),
+            XcodeComponentId::MetalToolchain => parse_metal_status(metal_sec, metal_fs_sec),
             other => {
                 let sdk_match = sdks.iter().find(|(_, sdk_id)| {
                     let lower = sdk_id.to_ascii_lowercase();
@@ -487,10 +630,13 @@ pub fn parse_xcode_catalog(raw: &str) -> XcodeCatalog {
         items.push(XcodeComponentStatus { id, state });
     }
 
+    let mobile_asset_status = parse_mobile_asset_status(mobile_asset_sec);
+
     XcodeCatalog {
         xcode_version,
         items,
         extra_sdks,
+        mobile_asset_status,
     }
 }
 
@@ -499,12 +645,75 @@ pub async fn probe_xcode_components(
     ssh: &SshBuildClient,
     cancel: CancellationToken,
 ) -> KyoResult<XcodeCatalog> {
-    let (log_tx, _log_rx) = flume::bounded::<LogEntry>(64);
+    let (log_tx, _) = flume::bounded::<LogEntry>(1);
     let env = BTreeMap::new();
     let res = ssh
         .exec_streaming(build_probe_components_command(), None, &env, log_tx, cancel)
         .await?;
+    if res.exit_code != 0 || !res.stdout_tail.contains(PROBE_MARK_XCODE) {
+        return Err(KyoError::Vm {
+            code: "XCODE_PROBE_FAILED",
+            message: format!(
+                "Failed to query Xcode SDKs (exit code {}): {}",
+                res.exit_code,
+                res.stderr_tail.lines().last().unwrap_or("unexpected output")
+            ),
+        });
+    }
     Ok(parse_xcode_catalog(&res.stdout_tail))
+}
+
+fn extract_xcodebuild_error_line(stderr: &str, stdout: &str) -> Option<String> {
+    let line = stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .find(|l| l.to_ascii_lowercase().contains("xcodebuild: error:"))
+        .or_else(|| {
+            stderr
+                .lines()
+                .chain(stdout.lines())
+                .map(str::trim)
+                .rev()
+                .find(|l| !l.is_empty() && l.to_ascii_lowercase().contains("error"))
+        })?;
+    Some(line.chars().take(220).collect::<String>())
+}
+
+fn format_component_install_error(
+    label: &str,
+    exit_code: i32,
+    stderr_tail: &str,
+    stdout_tail: &str,
+) -> KyoError {
+    let combined = format!("{stderr_tail}\n{stdout_tail}").to_ascii_lowercase();
+    if combined.contains("have not agreed to the xcode license")
+        || combined.contains("xcodebuild -license")
+    {
+        return KyoError::Vm {
+            code: "XCODE_LICENSE_REQUIRED",
+            message: "Accept the Xcode license in Anathema SSH before installing SDKs or components."
+                .to_owned(),
+        };
+    }
+    if combined.contains("failed fetching catalog for assettype") {
+        return KyoError::Vm {
+            code: "XCODE_COMPONENT_INSTALL_FAILED",
+            message: format!(
+                "Failed to install {label} (exit code {exit_code}): macOS MobileAsset (com.apple.mobileassetd) is disabled or unreachable in the VM, so xcodebuild cannot fetch the catalog."
+            ),
+        };
+    }
+    let message = match extract_xcodebuild_error_line(stderr_tail, stdout_tail) {
+        Some(detail) => format!("Failed to install {label} (exit code {exit_code}): {detail}"),
+        None => format!(
+            "Failed to install {label} (exit code {exit_code}). Check the VM console tab for details."
+        ),
+    };
+    KyoError::Vm {
+        code: "XCODE_COMPONENT_INSTALL_FAILED",
+        message,
+    }
 }
 
 /// Downloads and installs the selected Xcode SDKs/components sequentially over SSH.
@@ -518,7 +727,7 @@ pub async fn install_xcode_components_in_vm(
     let queue: Vec<XcodeComponentId> = components
         .iter()
         .copied()
-        .filter(|id| id.download_command().is_some())
+        .filter(|id| id.download_args().is_some())
         .collect();
     if queue.is_empty() {
         return Ok(Vec::new());
@@ -536,7 +745,7 @@ pub async fn install_xcode_components_in_vm(
         if cancel.is_cancelled() {
             return Err(KyoError::Cancelled);
         }
-        let Some(dl_cmd) = id.download_command() else {
+        let Some(dl_args) = id.download_args() else {
             continue;
         };
         let label = id.label();
@@ -544,29 +753,18 @@ pub async fn install_xcode_components_in_vm(
             .send_async(format!("[{}/{total}] Downloading {label}...", idx + 1))
             .await;
         let cmd = format!(
-            "DEV=\"${{DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)}}\"; export DEVELOPER_DIR=\"$DEV\"; \"$DEV/usr/bin/{dl_cmd}\""
+            "DEV=\"${{DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)}}\"; export DEVELOPER_DIR=\"$DEV\"; \"$DEV/usr/bin/xcodebuild\" {dl_args}"
         );
         let res = ssh
             .exec_streaming(&cmd, None, &env, log_tx.clone(), cancel.clone())
             .await?;
         if res.exit_code != 0 {
-            let combined = format!("{}\n{}", res.stderr_tail, res.stdout_tail).to_ascii_lowercase();
-            if combined.contains("have not agreed to the xcode license")
-                || combined.contains("xcodebuild -license")
-            {
-                return Err(KyoError::Vm {
-                    code: "XCODE_LICENSE_REQUIRED",
-                    message: "Accept the Xcode license in Anathema SSH before installing SDKs or components."
-                        .to_owned(),
-                });
-            }
-            return Err(KyoError::Vm {
-                code: "XCODE_COMPONENT_INSTALL_FAILED",
-                message: format!(
-                    "Failed to install {label} (exit code {}). Check the VM console tab for details.",
-                    res.exit_code
-                ),
-            });
+            return Err(format_component_install_error(
+                label,
+                res.exit_code,
+                &res.stderr_tail,
+                &res.stdout_tail,
+            ));
         }
         installed.push(id);
     }
@@ -695,5 +893,141 @@ Status: not installed
             .expect("metal");
         assert_eq!(metal.state, XcodeInstallState::NotInstalled);
         assert!(metal.state.is_downloadable());
+    }
+
+    #[test]
+    fn parses_real_xcode_26_simctl_platform_identifier_and_quotes_probe_markers() {
+        let cmd = build_probe_components_command();
+        assert!(!cmd.contains("echo ==="));
+        assert!(cmd.contains("printf '%s\\n' '===KYO_XCODE==='"));
+        let raw = r#"
+===KYO_XCODE===
+Xcode 26.6
+Build version 17F113
+===KYO_SDKS===
+iOS SDKs:
+	iOS 26.5                      	-sdk iphoneos26.5
+macOS SDKs:
+	macOS 26.5                    	-sdk macosx26.5
+	macOS 26.5                    	-sdk macosx26.5
+===KYO_METAL===
+xcodebuild: error: No downloaded assets found: com.apple.MobileAsset.MetalToolchain
+===KYO_RUNTIMES===
+{
+  "C8282852": {
+    "platformIdentifier": "com.apple.platform.iphonesimulator",
+    "runtimeIdentifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+    "state": "Ready",
+    "version": "26.5"
+  }
+}
+"#;
+        let cat = parse_xcode_catalog(raw);
+        let ios = cat.items.iter().find(|i| i.id == XcodeComponentId::Ios).expect("ios");
+        assert_eq!(
+            ios.state,
+            XcodeInstallState::Installed {
+                detail: "iOS 26.5 · Sim 26.5".to_owned()
+            }
+        );
+        let macos = cat.items.iter().find(|i| i.id == XcodeComponentId::MacOsSdk).expect("macos");
+        assert_eq!(
+            macos.state,
+            XcodeInstallState::Installed {
+                detail: "Bundled · macOS 26.5".to_owned()
+            }
+        );
+        assert!(XcodeComponentId::MacOsSdk.download_args().is_none());
+        assert_eq!(
+            XcodeComponentId::MetalToolchain.download_args(),
+            Some("-downloadComponent MetalToolchain")
+        );
+    }
+
+    #[test]
+    fn detects_standalone_metal_toolchain_and_disabled_mobileasset() {
+        let raw = r#"
+===KYO_XCODE===
+Xcode 26.6
+Build version 17F113
+===KYO_SDKS===
+iOS SDKs:
+	iOS 26.5                      	-sdk iphoneos26.5
+macOS SDKs:
+	macOS 26.5                    	-sdk macosx26.5
+===KYO_METAL===
+xcodebuild: error: No downloaded assets found: Failed querying assets for assetType (com.apple.MobileAsset.MetalToolchain)
+===KYO_METAL_FS===
+METAL_OK=1
+Apple metal version 32023.883 (metalfe-32023.883)
+com.apple.dt.toolchain.Metal.32023.883
+===KYO_RUNTIMES===
+{}
+===KYO_MOBILEASSET===
+disabled_off
+"#;
+        let cat = parse_xcode_catalog(raw);
+        let metal = cat
+            .items
+            .iter()
+            .find(|i| i.id == XcodeComponentId::MetalToolchain)
+            .expect("metal");
+        assert_eq!(
+            metal.state,
+            XcodeInstallState::Installed {
+                detail: "Installed (32023.883)".to_owned()
+            }
+        );
+        assert_eq!(cat.mobile_asset_status, MobileAssetStatus::DisabledInVm);
+    }
+
+    #[test]
+    fn handles_missing_metal_toolchain_and_available_mobileasset() {
+        let raw = r#"
+===KYO_XCODE===
+Xcode 26.6
+===KYO_SDKS===
+===KYO_METAL===
+===KYO_METAL_FS===
+METAL_OK=0
+===KYO_RUNTIMES===
+{}
+===KYO_MOBILEASSET===
+stopped
+"#;
+        let cat = parse_xcode_catalog(raw);
+        let metal = cat
+            .items
+            .iter()
+            .find(|i| i.id == XcodeComponentId::MetalToolchain)
+            .expect("metal");
+        assert_eq!(metal.state, XcodeInstallState::NotInstalled);
+        assert_eq!(cat.mobile_asset_status, MobileAssetStatus::Available);
+
+        assert_eq!(
+            parse_mobile_asset_status("running\n"),
+            MobileAssetStatus::Available
+        );
+        assert_eq!(parse_mobile_asset_status(""), MobileAssetStatus::Unknown);
+    }
+
+    #[test]
+    fn formats_component_install_errors_with_actionable_hint() {
+        let err = format_component_install_error(
+            "Metal Toolchain",
+            70,
+            "xcodebuild: error: Failed fetching catalog for assetType (com.apple.MobileAsset.MetalToolchain), serverParameters ({\n    RequestedBuild = 17F109;\n})",
+            "",
+        );
+        assert!(err.to_string().contains("com.apple.mobileassetd"));
+        assert!(err.to_string().contains("exit code 70"));
+
+        let err2 = format_component_install_error(
+            "watchOS",
+            65,
+            "xcodebuild: error: Disk quota exceeded",
+            "",
+        );
+        assert!(err2.to_string().contains("Disk quota exceeded"));
     }
 }

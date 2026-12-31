@@ -14,7 +14,9 @@ use crate::vm::auto_setup::{detect_host_hardware, vm_config_is_bootable};
 use crate::vm::controller::{
     AnathemaVmConfig, MIN_VM_CORES, MIN_VM_DISK_GB, MIN_VM_MEMORY_GB, VmLifecycleState,
 };
-use crate::vm::xcode_setup::{XcodeCatalog, XcodeComponentId, XcodeInstallState};
+use crate::vm::xcode_setup::{
+    MobileAssetStatus, XcodeCatalog, XcodeComponentId, XcodeInstallState,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum VmPanelMode {
@@ -103,13 +105,18 @@ impl VmPanelView {
     }
 
     pub fn apply_sdks_catalog(&mut self, catalog: XcodeCatalog, cx: &mut Context<Self>) {
-        self.sdks_selected.retain(|id| {
-            catalog
-                .items
-                .iter()
-                .find(|i| i.id == *id)
-                .is_some_and(|i| i.state.is_downloadable())
-        });
+        if catalog.mobile_asset_status == MobileAssetStatus::DisabledInVm {
+            self.sdks_selected.clear();
+        } else {
+            self.sdks_selected.retain(|id| {
+                id.download_args().is_some()
+                    && catalog
+                        .items
+                        .iter()
+                        .find(|i| i.id == *id)
+                        .is_some_and(|i| i.state.is_downloadable())
+            });
+        }
         self.sdks_catalog = Some(catalog);
         self.sdks_loading = false;
         self.sdks_error = None;
@@ -125,7 +132,12 @@ impl VmPanelView {
         entity: gpui::Entity<Self>,
     ) -> gpui::AnyElement {
         let hover: Hsla = theme.bg_hover.into();
-        let can_install = running && ssh_ready && !self.license_pending && !self.busy;
+        let mobile_asset_disabled = self
+            .sdks_catalog
+            .as_ref()
+            .is_some_and(|c| c.mobile_asset_status == MobileAssetStatus::DisabledInVm);
+        let can_install =
+            running && ssh_ready && !self.license_pending && !self.busy && !mobile_asset_disabled;
         let can_refresh = running && ssh_ready && !self.sdks_loading && !self.busy;
         let selected_count = self.sdks_selected.len();
         let subtitle = self
@@ -146,7 +158,9 @@ impl VmPanelView {
             .as_ref()
             .map_or(fallback_items.as_slice(), |c| c.items.as_slice());
         let has_downloadable = self.sdks_catalog.is_some()
-            && items.iter().any(|i| i.state.is_downloadable());
+            && items
+                .iter()
+                .any(|i| i.id.download_args().is_some() && i.state.is_downloadable());
         let extra_sdks = self
             .sdks_catalog
             .as_ref()
@@ -176,8 +190,11 @@ impl VmPanelView {
         let rows = items.iter().enumerate().map(|(idx, entry)| {
             let id = entry.id;
             let is_installing = self.sdks_installing.contains(&id);
-            let downloadable = self.sdks_catalog.is_some() && entry.state.is_downloadable();
-            let checked = downloadable && self.sdks_selected.contains(&id);
+            let downloadable = self.sdks_catalog.is_some()
+                && id.download_args().is_some()
+                && entry.state.is_downloadable();
+            let selectable = downloadable && !self.busy && !mobile_asset_disabled;
+            let checked = selectable && self.sdks_selected.contains(&id);
             let (badge_text, badge_color): (String, gpui::Rgba) = if is_installing {
                 ("Installing...".to_owned(), theme.accent)
             } else if self.sdks_catalog.is_none() {
@@ -218,7 +235,7 @@ impl VmPanelView {
                 .py(px(10.0))
                 .border_b_1()
                 .border_color(theme.border_hairline)
-                .when(downloadable && !self.busy, |row| {
+                .when(selectable, |row| {
                     row.cursor_pointer().on_click(move |_, _, cx| {
                         ent_toggle.update(cx, |v, cx| {
                             if !v.sdks_selected.insert(id) {
@@ -235,7 +252,7 @@ impl VmPanelView {
                         .gap(px(10.0))
                         .min_w_0()
                         .flex_1()
-                        .child(if downloadable {
+                        .child(if downloadable && !mobile_asset_disabled {
                             div()
                                 .size(px(16.0))
                                 .flex_shrink_0()
@@ -339,7 +356,11 @@ impl VmPanelView {
 
         let downloadable_ids: Vec<XcodeComponentId> = items
             .iter()
-            .filter(|i| self.sdks_catalog.is_some() && i.state.is_downloadable())
+            .filter(|i| {
+                self.sdks_catalog.is_some()
+                    && i.id.download_args().is_some()
+                    && i.state.is_downloadable()
+            })
             .map(|i| i.id)
             .collect();
         let selected_ordered: Vec<XcodeComponentId> = XcodeComponentId::ALL
@@ -453,6 +474,21 @@ impl VmPanelView {
                     .py(px(12.0))
                     .flex()
                     .flex_col()
+                    .when(mobile_asset_disabled, |el| {
+                        el.child(
+                            div()
+                                .mb(px(8.0))
+                                .p(px(10.0))
+                                .rounded(theme.radius_sm())
+                                .bg(theme.bg_inset)
+                                .border_1()
+                                .border_color(theme.caution)
+                                .font(fonts.ui(FontWeight::NORMAL))
+                                .text_size(px(11.5))
+                                .text_color(theme.caution)
+                                .child("Anathema disables macOS MobileAsset (com.apple.mobileassetd.plist.off), so xcodebuild cannot download components automatically. Installed toolchains and standalone .simruntime bundles still work."),
+                        )
+                    })
                     .when_some(self.sdks_error.clone(), |el, err| {
                         el.child(
                             div()
@@ -538,7 +574,11 @@ impl VmPanelView {
                                         }),
                                 )
                             })
-                            .when(has_downloadable && selected_count < downloadable_ids.len(), |row| {
+                            .when(
+                                has_downloadable
+                                    && !mobile_asset_disabled
+                                    && selected_count < downloadable_ids.len(),
+                                |row| {
                                 let ids = downloadable_ids.clone();
                                 row.child(
                                     Button::new("vm-sdks-select-missing")
@@ -1183,17 +1223,26 @@ impl Render for VmPanelView {
                                 )
                             })
                             .when(bootable && cfg_preview.xcode_installed, |el| {
+                                let mobile_asset_disabled =
+                                    self.sdks_catalog.as_ref().is_some_and(|c| {
+                                        c.mobile_asset_status == MobileAssetStatus::DisabledInVm
+                                    });
                                 let missing_count = self
                                     .sdks_catalog
                                     .as_ref()
                                     .map(|c| {
                                         c.items
                                             .iter()
-                                            .filter(|i| i.state.is_downloadable())
+                                            .filter(|i| {
+                                                i.id.download_args().is_some()
+                                                    && i.state.is_downloadable()
+                                            })
                                             .count()
                                     });
                                 let label = match missing_count {
-                                    Some(n) if n > 0 => format!("Install SDKs ({n} available)"),
+                                    Some(n) if n > 0 && !mobile_asset_disabled => {
+                                        format!("Install SDKs ({n} available)")
+                                    }
                                     Some(_) => "SDKs & Components".to_owned(),
                                     None => "Install SDKs".to_owned(),
                                 };
