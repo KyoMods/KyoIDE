@@ -201,10 +201,19 @@ impl BuildLogWriter {
     }
 
     pub fn write_line(&mut self, line: &str) {
+        self.write_line_buffered(line);
+        self.flush();
+    }
+
+    pub fn write_line_buffered(&mut self, line: &str) {
         for writer in &mut self.files {
-            if writeln!(writer, "{line}").is_ok() {
-                let _ = writer.flush();
-            }
+            let _ = writeln!(writer, "{line}");
+        }
+    }
+
+    pub fn flush(&mut self) {
+        for writer in &mut self.files {
+            let _ = writer.flush();
         }
     }
 }

@@ -29,38 +29,105 @@ fn append_tail(tail: &mut String, text: &str, max_bytes: usize, trim_to: usize) 
     }
 }
 
-/// Drains complete lines separated by `\n` (normalizing `\r\n` and bare `\r` progress updates) from `pending`.
+fn is_important_cr_segment(seg: &str) -> bool {
+    let clean = crate::build::diagnostic_parser::strip_ansi_codes(seg);
+    let trimmed = clean.trim_start();
+    trimmed.starts_with("INFO:")
+        || trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("FATAL:")
+        || trimmed.starts_with("WARNING:")
+        || trimmed.starts_with("Target ")
+        || trimmed.starts_with("Build ")
+}
+
+/// Drains complete lines separated by `\n` (normalizing `\r\n` and bare `\r` progress updates)
+/// from `pending`, while preserving Bazel `INFO:`/`ERROR:` summary segments overwritten by `\r`.
 fn drain_complete_lines(pending: &mut String) -> Vec<String> {
     let mut lines = Vec::new();
     while let Some(pos) = pending.find('\n') {
         let raw = pending[..pos].trim_end_matches('\r');
-        // Keep only the last segment when a tool overwrites a line with `\r`.
-        let line = raw.rsplit('\r').next().unwrap_or(raw);
-        lines.push(line.to_owned());
+        if raw.contains('\r') {
+            let segments: Vec<&str> = raw.split('\r').filter(|s| !s.is_empty()).collect();
+            let last_idx = segments.len().saturating_sub(1);
+            for (idx, seg) in segments.iter().enumerate() {
+                if idx == last_idx || is_important_cr_segment(seg) {
+                    lines.push((*seg).to_owned());
+                }
+            }
+            if segments.is_empty() {
+                lines.push(String::new());
+            }
+        } else {
+            lines.push(raw.to_owned());
+        }
         pending.drain(..=pos);
     }
     lines
 }
 
+const SYNC_EXCLUDES: &[&str] = &[
+    ".git",
+    "target",
+    "DerivedData",
+    ".build",
+    "node_modules",
+    ".DS_Store",
+    ".kyoide/out",
+];
+
 /// Builds GNU/BSD tar arguments for syncing `local_dir` without excluding nested `bazel-*` source directories.
 fn tar_sync_args(local_dir: &Path) -> Vec<std::ffi::OsString> {
-    vec![
-        "-C".into(),
-        local_dir.as_os_str().to_os_string(),
-        "--exclude=.git".into(),
-        "--exclude=target".into(),
-        "--exclude=DerivedData".into(),
-        "--exclude=.build".into(),
-        "--exclude=node_modules".into(),
-        "--exclude=.DS_Store".into(),
-        "--exclude=.kyoide/out".into(),
-        // Anchor Bazel output symlinks to the workspace root so subdirs like `build-system/bazel-rules` survive sync.
-        "--anchored".into(),
-        "--exclude=./bazel-*".into(),
-        "-cf".into(),
-        "-".into(),
-        ".".into(),
-    ]
+    let mut args: Vec<std::ffi::OsString> = vec!["-C".into(), local_dir.as_os_str().to_os_string()];
+    for ex in SYNC_EXCLUDES {
+        args.push(format!("--exclude={ex}").into());
+    }
+    // Anchor Bazel output symlinks to the workspace root so subdirs like `build-system/bazel-rules` survive sync.
+    args.push("--anchored".into());
+    args.push("--exclude=./bazel-*".into());
+    args.push("-cf".into());
+    args.push("-".into());
+    args.push(".".into());
+    args
+}
+
+/// Builds `rsync -a --delete` arguments compatible with both GNU rsync and macOS `openrsync`.
+/// Preserves guest-side root `bazel-*` symlinks (no `--delete-excluded`) and nested `bazel-*` dirs.
+fn rsync_sync_args(
+    ssh_rsh: &str,
+    local_dir: &Path,
+    user: &str,
+    host: &str,
+    remote_dir: &str,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec!["-a".into(), "--delete".into()];
+    for ex in SYNC_EXCLUDES {
+        args.push(format!("--exclude={ex}").into());
+    }
+    // Leading `/` anchors bazel-* exclusively to workspace root so `build-system/bazel-rules`
+    // is synced while guest `bazel-bin`/`bazel-out` output symlinks stay untouched.
+    args.push("--exclude=/bazel-*".into());
+    args.push("-e".into());
+    args.push(ssh_rsh.into());
+
+    let local_trimmed = local_dir.to_string_lossy();
+    let local_src = format!("{}/", local_trimmed.trim_end_matches('/'));
+    let remote_trimmed = format!("{}/", remote_dir.trim_end_matches('/'));
+    // Modern rsync (>=3.2.4) uses `--secluded-args` by default and passes the remote
+    // path directly over the rsync protocol rather than through the remote shell, so
+    // wrapping it in literal shell quotes would create a directory containing `'`.
+    let remote_dst = format!("{user}@{host}:{remote_trimmed}");
+
+    args.push(local_src.into());
+    args.push(remote_dst.into());
+    args
+}
+
+/// Builds the remote cleanup + tar-extract command used when `rsync` is unavailable.
+fn tar_remote_clean_extract_cmd(remote_dir: &str) -> String {
+    let q = shell_quote(remote_dir);
+    format!(
+        "mkdir -p {q} && find {q} -mindepth 1 -maxdepth 1 ! -name 'bazel-*' ! -name '.git' ! -name 'target' ! -name 'DerivedData' ! -name '.build' ! -name 'node_modules' -exec rm -rf -- {{}} + && COPYFILE_DISABLE=1 tar -xf - -C {q}"
+    )
 }
 
 /// Strictly quotes a string for safe inclusion inside a POSIX remote shell command.
@@ -261,28 +328,36 @@ impl SshBuildClient {
                         stdout_pending.push_str(&String::from_utf8_lossy(&data));
                         for line in drain_complete_lines(&mut stdout_pending) {
                             append_tail(&mut stdout_tail, &line, 16_384, 12_288);
-                            let _ = log_tx.try_send(LogEntry {
+                            let entry = LogEntry {
                                 seq: self.next_seq(),
                                 timestamp_ms: chrono::Utc::now().timestamp_millis(),
                                 stream: LogStreamKind::VmSerial,
                                 level: LogLevel::Info,
                                 process: Some("anathema".to_owned()),
                                 message: line,
-                            });
+                            };
+                            if let Err(flume::TrySendError::Full(retry)) = log_tx.try_send(entry) {
+                                tokio::task::yield_now().await;
+                                let _ = log_tx.try_send(retry);
+                            }
                         }
                     }
                     Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
                         stderr_pending.push_str(&String::from_utf8_lossy(&data));
                         for line in drain_complete_lines(&mut stderr_pending) {
                             append_tail(&mut stderr_tail, &line, 16_384, 12_288);
-                            let _ = log_tx.try_send(LogEntry {
+                            let entry = LogEntry {
                                 seq: self.next_seq(),
                                 timestamp_ms: chrono::Utc::now().timestamp_millis(),
                                 stream: LogStreamKind::BuildStderr,
                                 level: LogLevel::Warn,
                                 process: Some("anathema".to_owned()),
                                 message: line,
-                            });
+                            };
+                            if let Err(flume::TrySendError::Full(retry)) = log_tx.try_send(entry) {
+                                tokio::task::yield_now().await;
+                                let _ = log_tx.try_send(retry);
+                            }
                         }
                     }
                     Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
@@ -403,6 +478,18 @@ impl SshBuildClient {
         remote_dir: &VmPath,
         cancel: CancellationToken,
     ) -> KyoResult<()> {
+        if let (Ok(rsync_bin), Ok(ssh_bin)) = (which::which("rsync"), which::which("ssh")) {
+            match self
+                .upload_dir_via_rsync(rsync_bin, ssh_bin.clone(), local_dir, remote_dir, cancel.clone())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(KyoError::Cancelled) => return Err(KyoError::Cancelled),
+                Err(err) => {
+                    tracing::warn!(%err, "rsync workspace sync failed; falling back to clean tar sync");
+                }
+            }
+        }
         if let (Ok(ssh_bin), Ok(tar_bin)) = (which::which("ssh"), which::which("tar")) {
             return self
                 .upload_dir_via_openssh(ssh_bin, tar_bin, local_dir, remote_dir, cancel)
@@ -418,6 +505,112 @@ impl SshBuildClient {
             &cancel,
         )
         .await
+    }
+
+    async fn upload_dir_via_rsync(
+        &self,
+        rsync_bin: PathBuf,
+        ssh_bin: PathBuf,
+        local_dir: &HostPath,
+        remote_dir: &VmPath,
+        cancel: CancellationToken,
+    ) -> KyoResult<()> {
+        use std::process::Stdio;
+        use tokio::process::Command;
+
+        let openssh_kh = self
+            .known_hosts_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("openssh_known_hosts");
+        if let Some(parent) = openssh_kh.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+
+        // Ensure remote destination directory exists using the pooled SSH session (~2 ms).
+        let mkdir_cmd = format!("mkdir -p {}", shell_quote(remote_dir.as_str()));
+        let (mk_code, _, mk_err) = self
+            .exec_capture_bytes(&mkdir_cmd, 4096, cancel.clone())
+            .await?;
+        if mk_code != 0 {
+            return Err(KyoError::Vm {
+                code: "VM_SSH_SYNC_FAILED",
+                message: format!(
+                    "Failed to create remote workspace {} (exit {mk_code}): {}",
+                    remote_dir.as_str(),
+                    mk_err.trim()
+                ),
+            });
+        }
+
+        let ssh_rsh = format!(
+            "{} -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o UserKnownHostsFile={} -i {} -p {}",
+            shell_quote(&ssh_bin.to_string_lossy()),
+            shell_quote(&openssh_kh.to_string_lossy()),
+            shell_quote(&self.key_path.to_lossy_string()),
+            self.port
+        );
+        let args = rsync_sync_args(
+            &ssh_rsh,
+            local_dir.as_path(),
+            &self.user,
+            &self.host,
+            remote_dir.as_str(),
+        );
+
+        let mut cmd = Command::new(rsync_bin);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| KyoError::Vm {
+            code: "VM_RSYNC_FAILED",
+            message: format!("Failed to spawn rsync: {e}"),
+        })?;
+        let stderr_task = child.stderr.take().map(|mut err| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = err.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() < 8192 {
+                        let keep = (8192 - buf.len()).min(n);
+                        buf.extend_from_slice(&tmp[..keep]);
+                    }
+                }
+                String::from_utf8_lossy(&buf).trim().to_owned()
+            })
+        });
+
+        let status = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                return Err(KyoError::Cancelled);
+            }
+            res = child.wait() => res.map_err(|e| KyoError::Vm {
+                code: "VM_RSYNC_FAILED",
+                message: e.to_string(),
+            })?,
+        };
+        if !status.success() {
+            let msg = match stderr_task {
+                Some(t) => t.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            return Err(KyoError::Vm {
+                code: "VM_RSYNC_FAILED",
+                message: if msg.is_empty() {
+                    format!("rsync exited with {status}")
+                } else {
+                    format!("rsync exited with {status}: {msg}")
+                },
+            });
+        }
+        Ok(())
     }
 
     async fn upload_dir_via_openssh(
@@ -440,11 +633,7 @@ impl SshBuildClient {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
 
-        let remote_cmd = format!(
-            "mkdir -p {} && COPYFILE_DISABLE=1 tar -xf - -C {}",
-            shell_quote(remote_dir.as_str()),
-            shell_quote(remote_dir.as_str())
-        );
+        let remote_cmd = tar_remote_clean_extract_cmd(remote_dir.as_str());
 
         let mut ssh_cmd = Command::new(ssh_bin);
         ssh_cmd
@@ -1148,11 +1337,49 @@ mod tests {
     }
 
     #[test]
+    fn rsync_sync_deletes_stale_files_and_anchors_root_bazel_symlinks() {
+        let args: Vec<String> = rsync_sync_args(
+            "ssh -p 2222",
+            Path::new("/work/KyoGram"),
+            "nurssssky",
+            "127.0.0.1",
+            "/Users/nurssssky/KyoWorkspace/KyoGram",
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert!(args.contains(&"-a".to_owned()));
+        assert!(args.contains(&"--delete".to_owned()));
+        assert!(!args.contains(&"--delete-excluded".to_owned()));
+        assert!(args.contains(&"--exclude=/bazel-*".to_owned()));
+        assert_eq!(args[args.len() - 2], "/work/KyoGram/");
+        assert_eq!(
+            args[args.len() - 1],
+            "nurssssky@127.0.0.1:/Users/nurssssky/KyoWorkspace/KyoGram/"
+        );
+
+        let tar_clean = tar_remote_clean_extract_cmd("/Users/nurssssky/KyoWorkspace/KyoGram");
+        assert!(tar_clean.contains("! -name 'bazel-*'"));
+        assert!(tar_clean.contains("rm -rf --"));
+        assert!(tar_clean.contains("tar -xf - -C"));
+    }
+
+    #[test]
     fn drain_complete_lines_and_append_tail_preserve_utf8() {
         let mut pending = "alpha\r\nstep 1\rstep 2\npart".to_owned();
         let lines = drain_complete_lines(&mut pending);
         assert_eq!(lines, vec!["alpha", "step 2"]);
         assert_eq!(pending, "part");
+
+        let mut bazel = "INFO: 12186 processes: 9400 disk cache hit, 2786 local.\r[12,186 / 12,186] done\n".to_owned();
+        let bazel_lines = drain_complete_lines(&mut bazel);
+        assert_eq!(
+            bazel_lines,
+            vec![
+                "INFO: 12186 processes: 9400 disk cache hit, 2786 local.",
+                "[12,186 / 12,186] done"
+            ]
+        );
 
         let mut tail = String::new();
         for _ in 0..20 {

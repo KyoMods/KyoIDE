@@ -96,25 +96,35 @@ impl BuildOrchestrator {
         if let Some(global_path) = global_build_log_path() {
             log_paths.push(global_path);
         }
-        let (tee_file_tx, tee_file_rx) = flume::bounded::<String>(4096);
+        let (tee_file_tx, tee_file_rx) = flume::bounded::<String>(8192);
         let writer_task = tokio::task::spawn_blocking(move || {
             let mut writer = BuildLogWriter::open_truncated(&log_paths);
+            let mut unflushed = 0usize;
             while let Ok(line) = tee_file_rx.recv() {
-                writer.write_line(&line);
+                writer.write_line_buffered(&line);
+                unflushed += 1;
+                if unflushed >= 64 || tee_file_rx.is_empty() {
+                    writer.flush();
+                    unflushed = 0;
+                }
             }
+            writer.flush();
         });
 
-        let (tee_log_tx, tee_log_rx) = flume::bounded::<LogEntry>(2048);
-        let (tee_diag_tx, tee_diag_rx) = flume::bounded::<ParsedCompilerDiagnostic>(256);
+        let (tee_log_tx, tee_log_rx) = flume::bounded::<LogEntry>(4096);
+        let (tee_diag_tx, tee_diag_rx) = flume::bounded::<ParsedCompilerDiagnostic>(512);
         let (tee_phase_tx, tee_phase_rx) = flume::bounded::<BuildPhase>(64);
 
+        // Always persist every line losslessly to disk (`file_tx.send_async`), while
+        // forwarding non-blockingly (`try_send`) to the caller's channel so a slow or
+        // un-drained caller can never deadlock the build pipeline or drop trailing logs.
         let log_fwd = {
             let out_tx = log_tx.clone();
             let file_tx = tee_file_tx.clone();
             tokio::spawn(async move {
                 while let Ok(entry) = tee_log_rx.recv_async().await {
-                    let _ = file_tx.try_send(format_build_log_entry(&entry));
-                    let _ = out_tx.send_async(entry).await;
+                    let _ = file_tx.send_async(format_build_log_entry(&entry)).await;
+                    let _ = out_tx.try_send(entry);
                 }
             })
         };
@@ -123,8 +133,10 @@ impl BuildOrchestrator {
             let file_tx = tee_file_tx.clone();
             tokio::spawn(async move {
                 while let Ok(diag) = tee_diag_rx.recv_async().await {
-                    let _ = file_tx.try_send(format!("[DIAG {:?}] {}", diag.severity, diag.raw));
-                    let _ = out_tx.send_async(diag).await;
+                    let _ = file_tx
+                        .send_async(format!("[DIAG {:?}] {}", diag.severity, diag.raw))
+                        .await;
+                    let _ = out_tx.try_send(diag);
                 }
             })
         };
@@ -133,8 +145,10 @@ impl BuildOrchestrator {
             let file_tx = tee_file_tx.clone();
             tokio::spawn(async move {
                 while let Ok(phase) = tee_phase_rx.recv_async().await {
-                    let _ = file_tx.try_send(format!("=== PHASE: {} ===", phase.label()));
-                    let _ = out_tx.send_async(phase).await;
+                    let _ = file_tx
+                        .send_async(format!("=== PHASE: {} ===", phase.label()))
+                        .await;
+                    let _ = out_tx.try_send(phase);
                 }
             })
         };
@@ -268,6 +282,12 @@ impl BuildOrchestrator {
         }
         .await;
 
+        drop(ctx);
+        drop(tee_log_tx);
+        drop(tee_phase_tx);
+        let _ = log_fwd.await;
+        let _ = diag_fwd.await;
+        let _ = phase_fwd.await;
         if let Err(ref err) = run_res {
             let phase = if err.is_cancelled() {
                 BuildPhase::Cancelled
@@ -276,16 +296,11 @@ impl BuildOrchestrator {
                     message: err.to_string(),
                 }
             };
-            let _ = tee_file_tx.try_send(format!("=== PHASE: {} ===", phase.label()));
+            let _ = tee_file_tx
+                .send_async(format!("=== PHASE: {} ===", phase.label()))
+                .await;
         }
-
-        drop(ctx);
-        drop(tee_log_tx);
-        drop(tee_phase_tx);
         drop(tee_file_tx);
-        let _ = log_fwd.await;
-        let _ = diag_fwd.await;
-        let _ = phase_fwd.await;
         let _ = writer_task.await;
 
         run_res

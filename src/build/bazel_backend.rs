@@ -31,6 +31,11 @@ static IOS_APP_TARGET_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid ios_application regex")
 });
 
+static MODULE_DECL_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)module\s*\([^)]*?name\s*=\s*"([^"]+)""#)
+        .expect("valid module() regex")
+});
+
 /// Bazel (`rules_apple` / custom cross-toolchain) backend supporting local execution
 /// via `BuildEnvironment` or remote execution inside the Anathema macOS 27 VM.
 pub struct BazelBackend {
@@ -347,6 +352,301 @@ fn has_flag_prefix(extra_args: &[String], flag: &str) -> bool {
         .any(|a| a == flag || a.starts_with(&prefix))
 }
 
+/// Returns `true` when `extra_args` already passes `--override_module=<module_name>=...`.
+pub fn has_override_module(extra_args: &[String], module_name: &str) -> bool {
+    let eq_prefix = format!("--override_module={module_name}=");
+    let val_prefix = format!("{module_name}=");
+    for (idx, arg) in extra_args.iter().enumerate() {
+        if arg.starts_with(&eq_prefix) {
+            return true;
+        }
+        if arg == "--override_module"
+            && extra_args
+                .get(idx + 1)
+                .is_some_and(|next| next.starts_with(&val_prefix))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Discovers VM-specific module override directories under `build-input/` (such as
+/// `apple-support-vm`, `rules-swift-vm`, `rules-apple-unsigned`) whose `MODULE.bazel`
+/// declares `module(name = "...")`, skipping any module already overridden in `extra_args`.
+pub fn discover_build_input_overrides(root: &Path, extra_args: &[String]) -> Vec<(String, String)> {
+    let build_input = root.join("build-input");
+    let Ok(rd) = fs::read_dir(&build_input) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<_> = rd.flatten().collect();
+    dirs.sort_by_key(|e| e.file_name());
+    let mut out = Vec::new();
+    for entry in dirs {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        if !dir_name.ends_with("-vm") && !dir_name.ends_with("-unsigned") {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(path.join("MODULE.bazel")) else {
+            continue;
+        };
+        let Some(mod_name) = MODULE_DECL_NAME_RE
+            .captures(&content)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_owned())
+        else {
+            continue;
+        };
+        if has_override_module(extra_args, &mod_name)
+            || out.iter().any(|(existing, _)| existing == &mod_name)
+        {
+            continue;
+        }
+        out.push((mod_name, format!("build-input/{dir_name}")));
+    }
+    out
+}
+
+/// Returns `true` when `build-input/configuration-repository/BUILD` defines `host_xcodes`.
+fn has_host_xcodes_target(root: &Path) -> bool {
+    for fname in ["BUILD", "BUILD.bazel"] {
+        let p = root.join("build-input/configuration-repository").join(fname);
+        if let Ok(content) = fs::read_to_string(&p)
+            && content.contains("xcode_config(")
+            && content.contains("\"host_xcodes\"")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts Bazel's final process/cache summary (`INFO: <N> processes: ...`) and elapsed time.
+pub fn extract_bazel_cache_summary(stdout: &str, stderr: &str) -> Option<String> {
+    let mut elapsed: Option<String> = None;
+    let mut processes: Option<String> = None;
+    for text in [stderr, stdout] {
+        for raw in text.lines() {
+            let clean = strip_ansi_codes(raw);
+            let trimmed = clean.trim();
+            if trimmed.starts_with("INFO: Elapsed time:") {
+                elapsed = Some(trimmed.to_owned());
+            } else if trimmed.starts_with("INFO:") && trimmed.contains(" processes:") {
+                processes = Some(trimmed.to_owned());
+            }
+        }
+    }
+    match (processes, elapsed) {
+        (Some(p), Some(e)) => Some(format!("{p} | {e}")),
+        (Some(p), None) => Some(p),
+        (None, Some(e)) => Some(e),
+        (None, None) => None,
+    }
+}
+
+const APPLE_SUPPORT_COMPAT_PATCH_PY: &str = r#"
+import pathlib, sys
+
+p = pathlib.Path(sys.argv[1]) / "xcode/xcode_configure.bzl"
+if not p.is_file():
+    sys.exit(0)
+s = p.read_text()
+if "Fallback for macOS 27" in s or "xcode-select" in s.split("def _darwin_build_file")[-1]:
+    sys.exit(0)
+marker = "    if xcodeloc_err:"
+if marker not in s:
+    sys.exit(0)
+fallback = '''    if (xcodeloc_err or not toolchains) and xcodebuild_result.return_code == 0:
+        # Fallback for macOS 27 + Xcode 26 where LaunchServices hides Xcode (-10814).
+        sel = repository_ctx.execute([
+            "env",
+            "-i",
+            "DEVELOPER_DIR={}".format(env.get("DEVELOPER_DIR", default = "")),
+            "xcode-select",
+            "-p",
+        ], timeout)
+        dev_dir = sel.stdout.strip()
+        short_ver = _search_string(xcodebuild_result.stdout, "Xcode ", "\\n")
+        build_ver = _search_string(xcodebuild_result.stdout, "Build version ", "\\n")
+        if sel.return_code == 0 and dev_dir and short_ver:
+            parts = short_ver.split(".")
+            expanded = short_ver if len(parts) >= 3 else short_ver + ".0"
+            full = expanded + "." + build_ver if build_ver else expanded
+            aliases = [parts[0], short_ver]
+            if expanded != short_ver:
+                aliases.append(expanded)
+            if build_ver:
+                aliases.append(build_ver)
+            toolchains = [struct(version = full, aliases = aliases, developer_dir = dev_dir)]
+            xcodeloc_err = None
+
+    if xcodeloc_err:'''
+p.write_text(s.replace(marker, fallback, 1))
+"#;
+
+const RULES_SWIFT_COMPAT_PATCH_PY: &str = r##"
+import pathlib, sys
+
+root = pathlib.Path(sys.argv[1])
+
+p1 = root / "tools/explicit_modules/xcode_locator_repo.bzl"
+if p1.is_file():
+    s1 = p1.read_text()
+    needle = 'fail("xcode-locator compilation failed: " + err)'
+    if "_KYO_FALLBACK_SCRIPT" not in s1 and needle in s1:
+        header = '''_KYO_FALLBACK_SCRIPT = """#!/bin/sh
+DEV_DIR="$(xcode-select -p 2>/dev/null)"
+[ -d "$DEV_DIR" ] || DEV_DIR="/Applications/Xcode.app/Contents/Developer"
+APP_DIR="$(dirname "$(dirname "$DEV_DIR")")"
+VER="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP_DIR/Contents/Info.plist" 2>/dev/null || echo 26.6)"
+BUILD="$(/usr/libexec/PlistBuddy -c 'Print ProductBuildVersion' "$APP_DIR/Contents/version.plist" 2>/dev/null || true)"
+MAJOR="${VER%%.*}"
+FULL="$VER"
+case "$VER" in *.*.*) ;; *.*) FULL="$VER.0" ;; esac
+[ -n "$BUILD" ] && FULL="$FULL.$BUILD"
+ALIASES="$MAJOR,$VER"
+case "$VER" in *.*.*) ;; *.*) ALIASES="$ALIASES,$VER.0" ;; esac
+[ -n "$BUILD" ] && ALIASES="$ALIASES,$BUILD"
+if [ "$1" = "-v" ]; then
+  printf '%s:%s:%s\\n' "$FULL" "$ALIASES" "$DEV_DIR"
+elif [ -n "$1" ]; then
+  printf '%s\\n' "$DEV_DIR"
+else
+  printf '{\\n\\t"%s": "%s"\\n}\\n' "$FULL" "$DEV_DIR"
+fi
+"""
+
+'''
+        p1.write_text(
+            header + s1.replace(needle, 'rctx.file("xcode-locator-bin", _KYO_FALLBACK_SCRIPT, executable = True)', 1)
+        )
+
+p2 = root / "tools/explicit_modules/extensions.bzl"
+if p2.is_file():
+    s2 = p2.read_text()
+    needle2 = '    if err:\n        fail("xcode-locator failed: " + err)'
+    if "_kyo_fallback_xcode_toolchains" not in s2 and needle2 in s2 and "def _generate_local_repos" in s2:
+        helper = '''def _kyo_fallback_xcode_toolchains(module_ctx):
+    dev_dir = _default_xcode_path(module_ctx)
+    if not dev_dir:
+        return []
+    ver_res = module_ctx.execute(["xcodebuild", "-version"], environment = {"DEVELOPER_DIR": dev_dir})
+    if ver_res.return_code != 0:
+        return []
+    short_ver = ""
+    build_ver = ""
+    for line in ver_res.stdout.splitlines():
+        if line.startswith("Xcode "):
+            short_ver = line[len("Xcode "):].strip()
+        elif line.startswith("Build version "):
+            build_ver = line[len("Build version "):].strip()
+    if not short_ver:
+        return []
+    parts = short_ver.split(".")
+    expanded = short_ver if len(parts) >= 3 else short_ver + ".0"
+    full = expanded + "." + build_ver if build_ver else expanded
+    aliases = [parts[0], short_ver]
+    if expanded != short_ver:
+        aliases.append(expanded)
+    if build_ver:
+        aliases.append(build_ver)
+    return [struct(version = full, aliases = aliases, developer_dir = dev_dir)]
+
+'''
+        repl = '''    if err or not toolchains:
+        toolchains = _kyo_fallback_xcode_toolchains(module_ctx)
+    if not toolchains:
+        fail("xcode-locator failed: " + str(err))'''
+        s2 = s2.replace("def _generate_local_repos", helper + "def _generate_local_repos", 1)
+        s2 = s2.replace(needle2, repl, 1)
+        p2.write_text(s2)
+"##;
+
+fn encode_base64_ascii(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Builds a guest-side macOS 27 / Xcode 26 preflight shell snippet that:
+/// 1. Detects macOS >= 27 running Xcode < 27 (where LaunchServices hides Xcode with `-10814`),
+/// 2. Copies local `apple_support` / `rules_swift` modules (when not already overridden) into
+///    `$HOME/.cache/kyoide/bazel-vm-overrides/<proj>/` and patches their `xcode-locator`
+///    fallbacks in-place without modifying the synced project tree, and
+/// 3. Populates `KYO_AUTO_FLAGS` with the generated `--override_module=...` (and optional
+///    `--xcode_version=...`) flags.
+pub fn build_guest_macos27_compat_snippet(
+    project_name: &str,
+    apple_support_rel: Option<&str>,
+    rules_swift_rel: Option<&str>,
+    need_xcode_version_flag: bool,
+) -> String {
+    let safe_proj: String = project_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let as_arg = apple_support_rel.unwrap_or("");
+    let rs_arg = rules_swift_rel.unwrap_or("");
+    let need_xv = if need_xcode_version_flag { "1" } else { "0" };
+    let as_py_b64 = encode_base64_ascii(APPLE_SUPPORT_COMPAT_PATCH_PY.as_bytes());
+    let rs_py_b64 = encode_base64_ascii(RULES_SWIFT_COMPAT_PATCH_PY.as_bytes());
+
+    format!(
+        concat!(
+            "KYO_AUTO_FLAGS=\"\"; ",
+            "KYO_MAC_MAJOR=\"$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)\"; ",
+            "KYO_XCODE_SHORT=\"$(\"$KYO_DEV_DIR/usr/bin/xcodebuild\" -version 2>/dev/null | awk '/^Xcode /{{print $2; exit}}')\"; ",
+            "KYO_XCODE_BUILD=\"$(\"$KYO_DEV_DIR/usr/bin/xcodebuild\" -version 2>/dev/null | awk '/^Build version /{{print $3; exit}}')\"; ",
+            "KYO_XCODE_MAJOR=\"$(printf '%s' \"$KYO_XCODE_SHORT\" | cut -d. -f1)\"; ",
+            "if [ -n \"$KYO_MAC_MAJOR\" ] && [ \"$KYO_MAC_MAJOR\" -ge 27 ] 2>/dev/null && [ -n \"$KYO_XCODE_MAJOR\" ] && [ \"$KYO_XCODE_MAJOR\" -lt 27 ] 2>/dev/null; then ",
+            "KYO_XCODE_EXP=\"$KYO_XCODE_SHORT\"; ",
+            "case \"$KYO_XCODE_SHORT\" in *.*.*) ;; *.*) KYO_XCODE_EXP=\"$KYO_XCODE_SHORT.0\" ;; esac; ",
+            "KYO_XCODE_FULL=\"$KYO_XCODE_EXP\"; [ -n \"$KYO_XCODE_BUILD\" ] && KYO_XCODE_FULL=\"$KYO_XCODE_EXP.$KYO_XCODE_BUILD\"; ",
+            "if [ \"{need_xv}\" = \"1\" ] && [ -n \"$KYO_XCODE_FULL\" ]; then KYO_AUTO_FLAGS=\"$KYO_AUTO_FLAGS --xcode_version=$KYO_XCODE_FULL\"; fi; ",
+            "KYO_OVR_ROOT=\"$HOME/.cache/kyoide/bazel-vm-overrides/{safe_proj}\"; ",
+            "KYO_AS_SRC={as_q}; KYO_RS_SRC={rs_q}; ",
+            "if [ -n \"$KYO_AS_SRC\" ] && [ -d \"$KYO_AS_SRC\" ]; then ",
+            "mkdir -p \"$KYO_OVR_ROOT/apple_support\" && rsync -a --delete --exclude=.git \"$KYO_AS_SRC/\" \"$KYO_OVR_ROOT/apple_support/\" && ",
+            "python3 -c 'import base64; exec(base64.b64decode(\"{as_py_b64}\").decode())' \"$KYO_OVR_ROOT/apple_support\" && ",
+            "KYO_AUTO_FLAGS=\"$KYO_AUTO_FLAGS --override_module=apple_support=$KYO_OVR_ROOT/apple_support\"; ",
+            "fi; ",
+            "if [ -n \"$KYO_RS_SRC\" ] && [ -d \"$KYO_RS_SRC\" ]; then ",
+            "mkdir -p \"$KYO_OVR_ROOT/rules_swift\" && rsync -a --delete --exclude=.git \"$KYO_RS_SRC/\" \"$KYO_OVR_ROOT/rules_swift/\" && ",
+            "python3 -c 'import base64; exec(base64.b64decode(\"{rs_py_b64}\").decode())' \"$KYO_OVR_ROOT/rules_swift\" && ",
+            "KYO_AUTO_FLAGS=\"$KYO_AUTO_FLAGS --override_module=rules_swift=$KYO_OVR_ROOT/rules_swift\"; ",
+            "fi; ",
+            "fi"
+        ),
+        safe_proj = safe_proj,
+        need_xv = need_xv,
+        as_q = shell_quote(as_arg),
+        rs_q = shell_quote(rs_arg),
+        as_py_b64 = as_py_b64,
+        rs_py_b64 = rs_py_b64,
+    )
+}
+
 fn format_bazel_failure(exit_code: i32, stdout: &str, stderr: &str) -> KyoError {
     let combined = format!("{stderr}\n{stdout}");
     let lower = combined.to_ascii_lowercase();
@@ -493,6 +793,11 @@ impl BuildBackend for BazelBackend {
             } else {
                 " --disk_cache=\"$HOME/kyo-bazel-cache\"".to_owned()
             };
+            let curses_flag = if has_flag_prefix(&req.extra_args, "--curses") {
+                String::new()
+            } else {
+                " --curses=no".to_owned()
+            };
             // Pass DEVELOPER_DIR explicitly so Bazel skips xcode-locator LaunchServices lookups,
             // which fail with -10814 on macOS 27.3 + Xcode 26.6 (`version-too-low`).
             let mut dev_flags = String::new();
@@ -511,8 +816,61 @@ impl BuildBackend for BazelBackend {
             {
                 dev_flags.push_str(" --host_action_env=\"DEVELOPER_DIR=$KYO_DEV_DIR\"");
             }
+
+            // Auto-wire sibling VM override modules in `build-input/*-{vm,unsigned}` and
+            // auto-configure `@build_configuration//:host_xcodes` when present and not yet passed.
+            let auto_overrides =
+                discover_build_input_overrides(req.manifest.root.as_path(), &req.extra_args);
+            let mut auto_override_flags = String::new();
+            for (mod_name, rel_path) in &auto_overrides {
+                auto_override_flags.push(' ');
+                auto_override_flags.push_str(&shell_quote(&format!(
+                    "--override_module={mod_name}={rel_path}"
+                )));
+            }
+            let auto_host_xcodes = !has_flag_prefix(&req.extra_args, "--xcode_version_config")
+                && has_host_xcodes_target(req.manifest.root.as_path());
+            if auto_host_xcodes {
+                auto_override_flags.push_str(" --xcode_version_config=@build_configuration//:host_xcodes");
+            }
+
+            // For fresh projects without manual `build-input/*-vm` directories, automatically
+            // patch `apple_support` / `rules_swift` local_path_override copies into the guest
+            // cache when macOS >= 27 runs Xcode < 27 (`xcode-locator -10814` workaround).
+            let local_overrides = fs::read_to_string(req.manifest.root.join("MODULE.bazel").as_path())
+                .map(|c| extract_local_path_overrides(&c))
+                .unwrap_or_default();
+            let find_unoverridden_local = |name: &str| -> Option<String> {
+                if has_override_module(&req.extra_args, name)
+                    || auto_overrides.iter().any(|(m, _)| m == name)
+                {
+                    return None;
+                }
+                local_overrides
+                    .iter()
+                    .find(|(m, _)| m == name)
+                    .map(|(_, p)| p.clone())
+            };
+            let as_rel = find_unoverridden_local("apple_support");
+            let rs_rel = find_unoverridden_local("rules_swift");
+            let need_xcode_ver =
+                auto_host_xcodes && !has_flag_prefix(&req.extra_args, "--xcode_version");
+            let compat_snippet = build_guest_macos27_compat_snippet(
+                &req.manifest.name,
+                as_rel.as_deref(),
+                rs_rel.as_deref(),
+                need_xcode_ver,
+            );
+            if !auto_overrides.is_empty() || auto_host_xcodes {
+                self.emit_log(
+                    &ctx.log_tx,
+                    LogLevel::Info,
+                    format!("Auto-configured Bazel VM overrides:{auto_override_flags}"),
+                );
+            }
+
             let mut cmd = format!(
-                "{}; KYO_DEV_DIR=\"${{DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)}}\"; export DEVELOPER_DIR=\"$KYO_DEV_DIR\"; {bin_expr} build --show_result=10 -c {compilation_mode}{cache_flag}{dev_flags} {}",
+                "{}; KYO_DEV_DIR=\"${{DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)}}\"; export DEVELOPER_DIR=\"$KYO_DEV_DIR\"; {compat_snippet}; {bin_expr} build --show_result=10 -c {compilation_mode}{curses_flag}{cache_flag}{dev_flags}{auto_override_flags} $KYO_AUTO_FLAGS {}",
                 crate::vm::bazel_setup::GUEST_PATH_PREFIX,
                 shell_quote(&target)
             );
@@ -522,8 +880,9 @@ impl BuildBackend for BazelBackend {
             }
             self.emit_log(&ctx.log_tx, LogLevel::Info, format!("$ {cmd}"));
 
-            // Mirror remote lines into `diag_tx` so the Problems panel captures Bazel/Clang/Swift errors.
-            let (fwd_tx, fwd_rx) = flume::bounded::<LogEntry>(2048);
+            // Mirror remote lines losslessly into `out_log_tx` (backed by lossless disk log
+            // writer in BuildOrchestrator) and `diag_tx` so final cache counters never drop.
+            let (fwd_tx, fwd_rx) = flume::bounded::<LogEntry>(4096);
             let out_log_tx = ctx.log_tx.clone();
             let out_diag_tx = ctx.diag_tx.clone();
             let fwd_task = tokio::spawn(async move {
@@ -531,7 +890,7 @@ impl BuildBackend for BazelBackend {
                     if let Some(diag) = parse_compiler_line(&entry.message) {
                         let _ = out_diag_tx.try_send(diag);
                     }
-                    let _ = out_log_tx.try_send(entry);
+                    let _ = out_log_tx.send_async(entry).await;
                 }
             });
 
@@ -541,6 +900,14 @@ impl BuildBackend for BazelBackend {
                 .await;
             let _ = fwd_task.await;
             let out = out?;
+
+            if let Some(summary) = extract_bazel_cache_summary(&out.stdout_tail, &out.stderr_tail) {
+                self.emit_log(
+                    &ctx.log_tx,
+                    LogLevel::Info,
+                    format!("Bazel summary: {summary}"),
+                );
+            }
 
             if out.exit_code == 127 {
                 return Err(KyoError::Build {
@@ -795,5 +1162,51 @@ ERROR: Build did NOT complete successfully
 ";
         let summary = extract_bazel_error_summary("", stderr).expect("summary");
         assert!(summary.contains("rules_xcodeproj"), "{summary}");
+    }
+
+    #[test]
+    fn discovers_build_input_overrides_and_extracts_cache_summary() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let as_dir = tmp.path().join("build-input/apple-support-vm");
+        let ra_dir = tmp.path().join("build-input/rules-apple-unsigned");
+        fs::create_dir_all(&as_dir).expect("mkdir as");
+        fs::create_dir_all(&ra_dir).expect("mkdir ra");
+        fs::write(
+            as_dir.join("MODULE.bazel"),
+            "module(name = \"apple_support\", version = \"1.0.0\")\n",
+        )
+        .expect("write as");
+        fs::write(
+            ra_dir.join("MODULE.bazel"),
+            "module(\n    name = \"rules_apple\",\n    version = \"3.0.0\",\n)\n",
+        )
+        .expect("write ra");
+
+        let explicit = vec!["--override_module=rules_apple=custom/path".to_owned()];
+        let discovered = discover_build_input_overrides(tmp.path(), &explicit);
+        assert_eq!(
+            discovered,
+            vec![("apple_support".to_owned(), "build-input/apple-support-vm".to_owned())]
+        );
+        assert!(has_override_module(&explicit, "rules_apple"));
+        assert!(!has_override_module(&explicit, "apple_support"));
+
+        let snippet = build_guest_macos27_compat_snippet(
+            "KyoGram",
+            Some("./build-system/bazel-rules/apple_support"),
+            Some("./build-system/bazel-rules/rules_swift"),
+            true,
+        );
+        assert!(snippet.contains("apple_support"));
+        assert!(snippet.contains("rules_swift"));
+        assert!(snippet.contains("--xcode_version="));
+
+        let summary = extract_bazel_cache_summary(
+            "",
+            "INFO: Elapsed time: 312.450s, Critical Path: 88.12s\nINFO: 12186 processes: 9400 disk cache hit, 2786 local.\n",
+        )
+        .expect("cache summary");
+        assert!(summary.contains("9400 disk cache hit"), "{summary}");
+        assert!(summary.contains("312.450s"), "{summary}");
     }
 }
